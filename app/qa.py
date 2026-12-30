@@ -59,7 +59,8 @@ def check(source: str, target: str, lang: TargetLang, hits: list[Hit]) -> list[I
     elif len(words) >= 8 and cjk < len(words) * 0.6:
         add("omission", Severity.MAJOR, "The translation is much shorter than the source.")
 
-    leftover = {w for w in re.findall(r"(?<![A-Za-z])[a-z]{3,}(?![A-Za-z])", _KEEP.sub(" ", target)) if w in words}
+    # Compared in lower case: "Jockey" is left over when the source says "jockey", but a name stays allowed.
+    leftover = {w for w in re.findall(r"(?<![A-Za-z])[A-Za-z]{3,}(?![A-Za-z])", _KEEP.sub(" ", target)) if w.lower() in words}
     if cjk and leftover:
         add("untranslated", Severity.MAJOR, f"English words left in: {', '.join(sorted(leftover))}.")
 

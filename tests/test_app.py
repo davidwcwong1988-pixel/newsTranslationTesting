@@ -31,8 +31,10 @@ class FakeModels:
         if "reasoning_effort" in body and not self.can_think:
             return httpx.Response(400, json={"error": {"message": "model does not support thinking"}})
         user = body["messages"][1]["content"]
-        if "<machine>" in user:
-            text = self.proposals if isinstance(self.proposals, str) else json.dumps({"suggestions": self.proposals})
+        about = body.get("response_format", {}).get("json_schema", {}).get("name")
+        if about in ("names", "suggestions"):
+            mine = [p for p in self.proposals if ("type" in p) == (about == "names")]
+            text = self.proposals if isinstance(self.proposals, str) else json.dumps({about: mine})
             return httpx.Response(200, json={"choices": [{"message": {"content": text}, "finish_reason": "stop"}]})
         source = user.split("<source>")[1].split("</source>")[0]
         fixing = "Problems to fix" in user
@@ -250,6 +252,7 @@ def learn(api, models, project_id, *proposals):
     return r.json(), api.get("/api/suggestions").json()
 
 
+WORDING = {"kind": "term", "english": "", "wrong": "", "chinese": "", "rule": ""}
 PERCENT = {"kind": "style", "english": "per cent", "wrong": "百分之", "chinese": "%", "rule": "Write per cent as %."}
 
 
@@ -264,7 +267,7 @@ def edited(api, models, *pairs):
 
 def test_wording_needs_two_edits_then_reaches_new_projects_only_when_approved(api, models):
     first = edited(api, models, ("Profit rose 5 per cent.", "盈利升百分之五。", "盈利升5%。"))
-    assert learn(api, models, first, PERCENT) == ({"edits": 1, "new": 0}, [])
+    assert learn(api, models, first, PERCENT) == ({"confirmed": 1, "edits": 1, "new": 0}, [])
 
     second = edited(api, models, ("Sales fell 8 per cent.", "銷售跌百分之八。", "銷售跌8%。"))
     result, [s] = learn(api, models, second, PERCENT)
@@ -289,7 +292,7 @@ def test_approved_name_overrides_the_uploaded_list(api, models):
     models.translate["Deep Wave won easily."] = "深浪輕鬆勝出。"
     p = finish(api, start(api, "Deep Wave won easily.", termbases=[base["id"]]))
     confirm(api, p["segments"][0], "「大浪」輕鬆勝出。")
-    name = {"kind": "term", "english": "Deep Wave", "chinese": "「大浪」", "type": "Horse"}
+    name = {"english": "Deep Wave", "chinese": "「大浪」", "type": "Horse"}
     _, [s] = learn(api, models, p["id"], name)
     assert (s["text"], s["replaces"]) == ("大浪", "深浪")
     api.post(f"/api/suggestions/{s['id']}", json={"status": "approved"})
@@ -309,18 +312,29 @@ def test_claims_the_edits_do_not_prove_are_dropped(api, models):
                ("They reached a settlement.", "他們達成結算。", "他們達成和解。"))
     _, found = learn(
         api, models, p,
-        {"kind": "term", "english": "settlement", "chinese": "交收"},  # one confirmed sentence uses another word
-        {"kind": "term", "english": "Silver Fern", "chinese": "銀蕨", "type": "Horse"},  # invented
-        {"kind": "style", "wrong": "結算", "chinese": "清算", "rule": "x"},  # not what the person wrote
-        {"kind": "style", "wrong": "結算", "chinese": "交收", "rule": ""},  # says nothing
+        WORDING | {"english": "settlement", "chinese": "交收"},  # one confirmed sentence uses another word
+        {"english": "Silver Fern", "chinese": "銀蕨", "type": "Horse"},  # invented
+        WORDING | {"kind": "style", "wrong": "結算", "chinese": "清算", "rule": "x"},  # not what the person wrote
+        WORDING | {"kind": "style", "wrong": "結算", "chinese": "交收"},  # says nothing
     )
     assert found == []
+
+
+def test_confirmed_names_count_without_an_edit_but_common_words_do_not(api, models):
+    p = edited(api, models, ("The jockey rode Copper Lantern.", "騎師策騎銅燈籠。", "騎師策騎銅燈籠。"),
+               ("Northern Quay is out.", "Northern Quay退出。", "Northern Quay退出。"))
+    _, found = learn(
+        api, models, p, {"english": "Copper Lantern", "chinese": "銅燈籠", "type": "Horse"},
+        {"english": "jockey", "chinese": "騎師", "type": "Jockey"},
+        {"english": "Northern Quay", "chinese": "Northern Quay", "type": "Horse"},
+    )
+    assert [(s["english"], s["text"], s["type"]) for s in found] == [("Copper Lantern", "銅燈籠", "Horse")]
 
 
 def test_learning_survives_a_bad_answer_and_reports_an_outage(api, models):
     p = edited(api, models, ("Rates rose.", "息率升。", "利率上升。"))
     models.proposals = "no idea"
-    assert api.post(f"/api/projects/{p}/suggestions").json() == {"edits": 1, "new": 0}
+    assert api.post(f"/api/projects/{p}/suggestions").json() == {"confirmed": 1, "edits": 1, "new": 0}
     models.up = False
     assert api.post(f"/api/projects/{p}/suggestions").status_code == 502
 

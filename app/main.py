@@ -221,16 +221,16 @@ def create_app(config: config_module.Config | None = None, client: Client | None
 
     @app.post("/api/projects/{project_id}/suggestions")
     def suggest(project_id: int):
-        """Read this project's edits, then count support across every confirmed sentence in the language."""
+        """Read this project's confirmed sentences, then count support across all of them in the language."""
         project = get_project(project_id)
         sentences = store.confirmed(project["lang"])
-        edits = corrections([s for s in sentences if s.project_id == project_id])
+        own = [s for s in sentences if s.project_id == project_id]
         try:
-            proposals = client.propose(project["reviewer"] or project["translator"], edits, TargetLang(project["lang"]))
+            proposals = client.propose(project["reviewer"] or project["translator"], own, TargetLang(project["lang"]))
         except LLMError as e:
             raise HTTPException(502, str(e)) from e
         found = verify(proposals, sentences, store.term_index(project_id))
-        return {"edits": len(edits), "new": store.add_suggestions(project["lang"], found)}
+        return {"confirmed": len(own), "edits": len(corrections(own)), "new": store.add_suggestions(project["lang"], found)}
 
     @app.get("/api/suggestions")
     def suggestions(lang: TargetLang = TargetLang.TRADITIONAL_HK):

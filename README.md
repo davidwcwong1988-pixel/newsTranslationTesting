@@ -56,8 +56,8 @@ Each step finishes for the whole document before the next one starts, so that a 
 
 ## Learning from your edits
 
-1. Confirm your corrections in a project, then press "Learn from my edits".
-2. The model proposes names and style rules. Code keeps only those that your edits prove: a name needs one edit, anything else needs two. A fixed term is dropped if any confirmed sentence translates it differently.
+1. Confirm sentences in a project, with your corrections, then press "Learn from my edits".
+2. The model proposes names, fixed terms and style rules. Code keeps only those that the text proves: a name needs one confirmed sentence, anything else needs two edited ones. A fixed term is dropped if any confirmed sentence translates it differently.
 3. Approve, reword or dismiss each one on the Suggestions page. Approved names override other lists.
 4. New projects use approved suggestions unless you untick them. Existing projects keep their style rules.
 

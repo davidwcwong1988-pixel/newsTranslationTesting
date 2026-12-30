@@ -89,6 +89,8 @@ def test_leftover_english_is_caught():
     source = "She disliked the wide barrier at the ABC Mile"
     assert [i.category for i in check(source, "牠在ABC一哩賽不喜歡wide檔位", HK, [])] == ["untranslated"]
     assert check(source, "牠在ABC一哩賽不喜歡外檔", HK, []) == []
+    assert [i.category for i in check("The jockey rode Copper Lantern", "騎師(Jockey)策騎Copper Lantern", HK, [])] == ["untranslated"]
+    assert check("The jockey rode Copper Lantern", "騎師策騎Copper Lantern", HK, []) == []
 
 
 def test_accuracy_against_a_reference():

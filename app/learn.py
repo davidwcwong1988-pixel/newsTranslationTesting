@@ -1,4 +1,4 @@
-"""Learn from confirmed edits. The model proposes, this code keeps only what the edits prove, a person approves."""
+"""Learn from confirmed sentences. The model proposes, this code keeps only what the text proves, a person approves."""
 
 import re
 from enum import StrEnum
@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from .terms import NAME_KINDS, TermIndex
 
 LEARNED_LISTS = {"zh-HK": "Approved suggestions (Traditional)", "zh-CN": "Approved suggestions (Simplified)"}
-MIN_EDITS = 2  # A name is a fact, so one correction is enough. Anything else must repeat.
+MIN_EDITS = 2  # for wording. A name is a fact, so one confirmed sentence is enough.
 MAX_EXAMPLES = 5
 
 
@@ -31,7 +31,7 @@ class Edit(BaseModel):
 
 
 class Proposal(BaseModel):
-    """What the model claims. Nothing in it is trusted until `verify` finds it in the edits."""
+    """What the model claims. Nothing in it is trusted until `verify` finds it in the text."""
 
     kind: Literal["term", "style"]
     english: str = ""
@@ -81,8 +81,12 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             added = not chinese or final.count(chinese) > draft.count(chinese)
             return applies(e) and removed and added
 
-        evidence = [e for e in edits if shows(e)]
-        is_name = p.kind == "term" and p.type.lower() in NAME_KINDS
+        # "jockey" is a word and "Ann Lee" is a name, whatever type the model gives them.
+        is_name = p.kind == "term" and p.type.lower() in NAME_KINDS and english[0].isupper()
+        if p.kind == "term" and not re.search(r"[\u3400-\u9fff]", chinese):
+            continue
+        # A person who confirms a sentence has accepted its names, so an unedited one counts too.
+        evidence = [s for s in sentences if applies(s) and chinese in _plain(s.final)] if is_name else [e for e in edits if shows(e)]
         if len(evidence) < (1 if is_name else MIN_EDITS):
             continue
         if p.kind == "term":
@@ -100,7 +104,7 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
                 continue
         kept.setdefault((p.kind, english.lower(), wrong if p.kind == "style" else "", chinese), Suggestion(
             kind=p.kind, english=english, wrong=wrong if p.kind == "style" else "", chinese=chinese,
-            type=p.type if p.kind == "term" else "Other", rule=rule,
+            type=p.type if is_name else "Other", rule=rule,
             evidence=evidence[-MAX_EXAMPLES:], against=len(against), replaces=replaces,
         ))
     return list(kept.values())

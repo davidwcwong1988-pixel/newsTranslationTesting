@@ -173,11 +173,11 @@ async function editorView(id) {
   }
   async function learn(event) {
     const button = event.target;
-    button.disabled = true; button.textContent = "Reading your edits…";
+    button.disabled = true; button.textContent = "Reading…";
     try {
       const r = await api(`projects/${id}/suggestions`, { method: "POST" });
-      toast(!r.edits ? "You haven't changed any confirmed sentence here." : r.new ? `${r.new} new from ${r.edits} edited sentences.`
-        : `Nothing new from ${r.edits} edited sentences. A wording habit needs two edits before it is suggested.`);
+      toast(`${r.new || "Nothing"} new from ${r.confirmed} confirmed sentences, ${r.edits} of them edited.`
+        + (r.new ? "" : " A wording habit needs two edits before it is suggested."));
       if (r.new) { sessionStorage.setItem("suggestions-lang", project.lang); location.hash = "#/suggestions"; }
     } finally { button.disabled = false; button.textContent = "Learn from my edits"; }
   }
@@ -350,8 +350,8 @@ async function suggestionsView() {
       text,
       s.replaces && el("p", { class: "small" }, tag(["Changes a list", "warn"]), ` Your term lists now say ${s.replaces}.`),
       s.against > 0 && el("p", { class: "small" }, tag(["Check", "warn"]), ` ${s.against} confirmed ${s.against === 1 ? "sentence does" : "sentences do"} not follow this.`),
-      el("details", { class: "small" }, el("summary", {}, `${s.evidence.length} edited ${s.evidence.length === 1 ? "sentence" : "sentences"}`), s.evidence.map((e) =>
-        el("div", { class: "example" }, el("div", { lang: "en" }, e.source), el("div", { lang: lang.value, class: "muted" }, `Machine: ${e.draft}`), el("div", { lang: lang.value }, `You: ${e.final}`)))),
+      el("details", { class: "small" }, el("summary", {}, `${s.evidence.length} confirmed ${s.evidence.length === 1 ? "sentence" : "sentences"}`), s.evidence.map((e) =>
+        el("div", { class: "example" }, el("div", { lang: "en" }, e.source), e.draft !== e.final && el("div", { lang: lang.value, class: "muted" }, `Machine: ${e.draft}`), el("div", { lang: lang.value }, `${e.draft === e.final ? "Confirmed" : "You"}: ${e.final}`)))),
       el("div", { class: "row" }, ...(open ? [el("button", { class: "primary", onclick: set("approved") }, "Approve"), el("button", { onclick: set("dismissed") }, "Dismiss")]
         : [el("button", { class: "quiet", onclick: set("pending") }, s.status === "approved" ? "Stop using" : "Reconsider")])));
   }
