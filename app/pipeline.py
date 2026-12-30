@@ -9,7 +9,8 @@ import logging
 import threading
 
 from .db import SegmentGone, Store, load_issues
-from .domain import Issue, Origin, Severity, Stage, TargetLang, fixable, score
+from .domain import Issue, Lesson, Origin, Severity, Stage, TargetLang, fixable, score
+from .learn import verify
 from .llm import Client, LLMError, ReviewUnreadable
 from .qa import check
 from .terms import quote_horses
@@ -31,6 +32,28 @@ class Pipeline:
         self._review(project, lang, terms, Stage.TRANSLATED)
         self._fix(project, lang, terms)
         self._review(project, lang, terms, Stage.FIXED)
+
+    def learn(self) -> bool:
+        """Turn newly confirmed sentences into suggestions. Returns False when none are waiting."""
+        work = self._store.start_lessons()
+        if work is None:
+            return False
+        project, ids = work
+        lang = TargetLang(project["lang"])
+        result = Lesson.FAILED
+        try:
+            own = [s for s in self._store.confirmed(lang.value) if s.id in ids]
+            proposals, complete = self._client.propose(project["reviewer"] or project["translator"], own, lang)
+            # Read the sentences again, because a person may have changed one while the model was thinking.
+            found = verify(proposals, self._store.confirmed(lang.value), self._store.term_index(project["id"]))
+            self._store.add_suggestions(lang.value, found)
+            result = Lesson.DONE if complete else Lesson.FAILED
+        except LLMError as e:
+            log.warning("no lessons for project %s: %s", project["id"], e)
+        except Exception:
+            log.exception("lessons for project %s failed", project["id"])
+        self._store.finish_lessons(project["id"], result)
+        return True
 
     def _translate(self, project: dict, lang: TargetLang, terms) -> None:
         segments = self._store.segments(project["id"])
@@ -136,6 +159,8 @@ class Worker:
     def _loop(self) -> None:
         while not self._stop.is_set():
             self._wake.clear()
+            if self._pipeline.learn():
+                continue
             project = self._store.one(
                 "SELECT * FROM project WHERE status IN ('queued','running') ORDER BY status DESC, id LIMIT 1"
             )

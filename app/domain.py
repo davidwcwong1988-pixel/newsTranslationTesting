@@ -32,6 +32,16 @@ class Decision(StrEnum):
     REJECTED = "rejected"
 
 
+class Lesson(StrEnum):
+    """Whether the model has compared a confirmed sentence with its own draft yet."""
+
+    NONE = ""
+    QUEUED = "queued"
+    READING = "reading"
+    DONE = "done"
+    FAILED = "failed"
+
+
 class Origin(StrEnum):
     TM = "tm"
     REPEAT = "repeat"

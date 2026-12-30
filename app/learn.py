@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from .terms import NAME_KINDS, TermIndex
 
 LEARNED_LISTS = {"zh-HK": "Approved suggestions (Traditional)", "zh-CN": "Approved suggestions (Simplified)"}
-MIN_EDITS = 2  # for wording. A name is a fact, so one confirmed sentence is enough.
+MIN_EDITS = 2  # before a word becomes a required term. Until then it is preferred wording, which nothing enforces.
 MAX_EXAMPLES = 5
 
 
@@ -45,6 +45,7 @@ class Suggestion(Proposal):
     evidence: list[Edit]
     against: int = 0  # confirmed sentences that contradict it
     replaces: str = ""  # what the current lists require instead
+    soft: bool = False  # preferred wording, not a required term
 
     @property
     def text(self) -> str:
@@ -74,7 +75,8 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
     for p in proposals:
         # A style rule says in words when it applies, and the edits show where it did.
         english = p.english.strip() if p.kind == "term" else ""
-        wrong, chinese = _plain(p.wrong), _plain(p.chinese)
+        # The person's words prove a term. What they replaced is only the model's reading of the draft.
+        wrong, chinese = _plain(p.wrong) if p.kind == "style" else "", _plain(p.chinese)
         if wrong == chinese or (p.kind == "term" and not (english and chinese)):
             continue
 
@@ -102,12 +104,13 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             continue
         # A person who confirms a sentence has accepted its names, so an unedited one counts too.
         evidence = [s for s in sentences if applies(s) and uses(s)] if is_name else [e for e in edits if shows(e)]
-        if len(evidence) < (1 if is_name else MIN_EDITS):
+        if not evidence:
             continue
+        soft = False
         if p.kind == "term":
             against = [s for s in sentences if applies(s) and not uses(s)]
-            if against and not is_name:
-                continue  # The English has more than one good translation, so it must not be enforced.
+            # Other confirmed wording means that the English has more than one good translation.
+            soft = not is_name and (len(evidence) < MIN_EDITS or bool(against))
             current = [h for h in terms.find(english) if h.text.lower() == english.lower()]
             if any(chinese in h.allowed for h in current):
                 continue
@@ -117,9 +120,9 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             replaces, rule = "", " ".join(p.rule.split())
             if not rule:
                 continue
-        kept.setdefault((p.kind, english.lower(), wrong if p.kind == "style" else "", chinese), Suggestion(
-            kind=p.kind, english=english, wrong=wrong if p.kind == "style" else "", chinese=chinese,
+        kept.setdefault((p.kind, english.lower(), wrong, chinese), Suggestion(
+            kind=p.kind, english=english, wrong=wrong, chinese=chinese,
             type=p.type if is_name else "Other", rule=rule,
-            evidence=evidence[-MAX_EXAMPLES:], against=len(against), replaces=replaces,
+            evidence=evidence[-MAX_EXAMPLES:], against=len(against), replaces=replaces, soft=soft,
         ))
     return list(kept.values())

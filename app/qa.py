@@ -45,6 +45,8 @@ def check(source: str, target: str, lang: TargetLang, hits: list[Hit]) -> list[I
 
     words = re.findall(r"[A-Za-z]+", plain)
     for hit in hits:
+        if hit.term.soft:
+            continue
         if not hit.allowed:
             japanese = f" ({hit.term.japanese})" if hit.term.japanese else ""
             unknown = f"The lists have no Chinese name for {hit.text}{japanese}"

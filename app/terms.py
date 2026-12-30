@@ -35,6 +35,7 @@ class Term:
     japanese: str = ""
     termbase: str = ""
     level: str = "company"
+    soft: bool = False  # preferred wording: the models are told, but no check demands it
 
     @property
     def allowed(self) -> tuple[str, ...]:
@@ -165,6 +166,17 @@ def _initials_match(name: str, text: str) -> bool:
 
 
 class TermIndex:
+    """Preferred wording is looked up apart, so a phrase never hides a name inside it."""
+
+    def __init__(self, terms: list[Term]):
+        self._required = _Names([t for t in terms if not t.soft])
+        self._preferred = _Names([t for t in terms if t.soft])
+
+    def find(self, text: str) -> list[Hit]:
+        return self._required.find(text) + self._preferred.find(text)
+
+
+class _Names:
     """Looks names up by their first word, so lists with 100,000 names stay fast."""
 
     def __init__(self, terms: list[Term]):

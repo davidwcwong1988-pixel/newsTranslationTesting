@@ -18,7 +18,7 @@ from .accuracy import compare
 from .db import Store, load_issues
 from .documents import DocumentError, export_xliff, join_sentences, read_units, split_sentences, write_units
 from .domain import Decision, Origin, Stage, TargetLang, needs_human
-from .learn import LEARNED_LISTS, SuggestionStatus, corrections, verify
+from .learn import LEARNED_LISTS, SuggestionStatus
 from .llm import Client, LLMError
 from .pipeline import Pipeline, Worker
 from .qa import check, mixed_terms
@@ -158,11 +158,12 @@ def create_app(config: config_module.Config | None = None, transport: httpx.Base
             issues = load_issues(s["issues"]) + mixed.get(s["id"], [])
             segments.append({
                 **{k: s[k] for k in ("id", "ord", "unit", "source", "target", "origin", "match_percent",
-                                     "stage", "decision", "score")},
+                                     "stage", "decision", "score", "lesson")},
+                "machine": s["draft"] if s["decision"] == Decision.CONFIRMED and s["draft"] != s["target"] else "",
                 "issues": issues,
                 "needs_human": s["stage"] == Stage.DONE and s["decision"] == Decision.PENDING and needs_human(issues),
                 "terms": [
-                    {"text": h.text, "allowed": h.allowed, "termbase": h.term.termbase, "dnt": h.term.dnt}
+                    {"text": h.text, "allowed": h.allowed, "termbase": h.term.termbase, "dnt": h.term.dnt, "preferred": h.term.soft}
                     for h in hits[s["id"]] if h.allowed
                 ],
             })
@@ -219,20 +220,16 @@ def create_app(config: config_module.Config | None = None, transport: httpx.Base
             raise HTTPException(409, "The model is still working on this segment.")
         if decision == Decision.CONFIRMED:
             store.fill(project["id"], segment, target, [i for i in issues if i.by == "check"])
+            worker.wake()  # to look for a lesson
         return {"ok": True}
 
     @app.post("/api/projects/{project_id}/suggestions")
     def suggest(project_id: int):
-        """Read this project's confirmed sentences, then count support across all of them in the language."""
-        project = get_project(project_id)
-        sentences = store.confirmed(project["lang"])
-        own = [s for s in sentences if s.project_id == project_id]
-        try:
-            proposals = client.propose(project["reviewer"] or project["translator"], own, TargetLang(project["lang"]))
-        except LLMError as e:
-            raise HTTPException(502, str(e)) from e
-        found = verify(proposals, sentences, store.term_index(project_id))
-        return {"confirmed": len(own), "edits": len(corrections(own)), "new": store.add_suggestions(project["lang"], found)}
+        """Look for lessons again in every confirmed sentence of the project."""
+        get_project(project_id)
+        queued = store.queue_lessons(project_id)
+        worker.wake()
+        return {"queued": queued}
 
     @app.get("/api/suggestions")
     def suggestions(lang: TargetLang = TargetLang.TRADITIONAL_HK):

@@ -1,6 +1,7 @@
 """Drive the real HTTP API and worker against a scripted model server."""
 
 import json
+import sqlite3
 import time
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Config
+from app.db import _ADDED
 from app.main import create_app
 
 
@@ -170,7 +172,6 @@ def test_restart_resumes_without_repeating_work(models, config):
     with app() as api:
         project_id = start(api, "Rates rose.", use_drafts="false")
         finish(api, project_id)
-    import sqlite3
     with sqlite3.connect(config.db_path) as c:
         c.execute("UPDATE project SET status='running'")
         c.execute("UPDATE segment SET stage='translated', score=NULL")
@@ -215,15 +216,21 @@ def test_house_style_reaches_both_models(api, models):
     assert len(models.systems) == 2 and all("Use short sentences" in s for s in models.systems)
 
 
-def test_database_from_the_first_version_still_opens(models, config):
-    import sqlite3
+def test_an_older_database_still_opens_and_its_edits_give_lessons(models, config):
+    def app():
+        return TestClient(create_app(config, httpx.MockTransport(models)))
 
-    from app.db import SCHEMA
+    with app() as api:
+        p = edited(api, models, ("It is one of the main risks.", "這是主要風險之一。", "此乃最大隱憂之一。"))
+        lessons(api, p)
     with sqlite3.connect(config.db_path) as c:
-        c.executescript(SCHEMA.replace(" style TEXT NOT NULL DEFAULT '',", "").replace("  reference TEXT NOT NULL DEFAULT '', use_memory INTEGER NOT NULL DEFAULT 1,\n", "")
-                        .replace("  draft TEXT NOT NULL DEFAULT '', candidate", "  candidate").replace(",\n  segment_id INTEGER NOT NULL DEFAULT 0", ""))
-    with TestClient(create_app(config, httpx.MockTransport(models))) as api:
-        finish(api, start(api, "Rates rose.", style="x"))
+        for table, column, _ in _ADDED:
+            c.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    models.proposals = [WORDING | {"english": "main risks", "chinese": "最大隱憂"}]
+    with app() as api:
+        assert lessons(api, p) == ["done"]
+        [s] = api.get("/api/suggestions").json()
+        assert s["evidence"][0]["draft"] == "這是主要風險之一。"  # recovered from the feedback log
 
 
 def test_exports(api):
@@ -244,11 +251,23 @@ def confirm(api, segment, target, action="confirm", reason=""):
     assert r.status_code == 200, r.text
 
 
+def lessons(api, project_id) -> list[str]:
+    """The lesson state of each sentence, once the worker has read them all."""
+    for _ in range(200):
+        states = [s["lesson"] for s in api.get(f"/api/projects/{project_id}").json()["segments"]]
+        if not {"queued", "reading"} & set(states):
+            return states
+        time.sleep(0.02)
+    raise AssertionError(states)
+
+
 def learn(api, models, project_id, *proposals):
+    lessons(api, project_id)
     models.proposals = proposals
     r = api.post(f"/api/projects/{project_id}/suggestions")
     assert r.status_code == 200, r.text
-    return r.json(), api.get("/api/suggestions").json()
+    lessons(api, project_id)
+    return api.get("/api/suggestions").json()
 
 
 WORDING = {"kind": "term", "english": "", "wrong": "", "chinese": "", "rule": ""}
@@ -264,13 +283,42 @@ def edited(api, models, *pairs):
     return project_id
 
 
-def test_wording_needs_two_edits_then_reaches_new_projects_only_when_approved(api, models):
-    first = edited(api, models, ("Profit rose 5 per cent.", "盈利升百分之五。", "盈利升5%。"))
-    assert learn(api, models, first, PERCENT) == ({"confirmed": 1, "edits": 1, "new": 0}, [])
+def test_confirming_one_edit_gives_a_lesson_without_asking(api, models):
+    models.proposals = [WORDING | {"english": "main risks", "wrong": "風險", "chinese": "最大隱憂"}]
+    p = edited(api, models, ("It is one of the main risks.", "這是主要風險之一。", "此乃最大隱憂之一。"))
+    assert lessons(api, p) == ["done"]
+    [s] = api.get(f"/api/projects/{p}").json()["segments"]
+    assert (s["machine"], s["target"]) == ("這是主要風險之一。", "此乃最大隱憂之一。")
+    [found] = api.get("/api/suggestions").json()
+    assert (found["text"], found["soft"], [e["id"] for e in found["evidence"]]) == ("最大隱憂", 1, [s["id"]])
 
+    api.post(f"/api/suggestions/{found['id']}", json={"status": "approved"})
+    models.calls.clear()
+    [new, other] = finish(api, start(api, "Debt is among the main risks. Rates rose."))["segments"]
+    prompts = {source: user for _, _, source, user in models.calls}
+    assert "Preferred wording, where the meaning is the same:\n- main risks: 最大隱憂" in prompts[new["source"]]
+    assert "Preferred wording" not in prompts[other["source"]]
+    assert (new["issues"], new["terms"][0]["preferred"]) == ([], True)  # told, but not enforced
+
+
+def test_a_lesson_follows_the_sentence_it_came_from(api, models):
+    models.proposals = [WORDING | {"english": "main risks", "chinese": c} for c in ("最大隱憂", "頭號風險")]
+    p = edited(api, models, ("It is one of the main risks.", "這是主要風險之一。", "此乃最大隱憂之一。"))
+    lessons(api, p)
+    [s] = api.get(f"/api/projects/{p}").json()["segments"]
+    confirm(api, s, "此乃頭號風險之一。")
+    lessons(api, p)
+    assert [f["text"] for f in api.get("/api/suggestions").json()] == ["頭號風險"]
+    confirm(api, s, "此乃頭號風險之一。", action="reopen")
+    assert (lessons(api, p), api.get("/api/suggestions").json()) == ([""], [])
+
+
+def test_wording_reaches_new_projects_only_when_approved(api, models):
+    first = edited(api, models, ("Profit rose 5 per cent.", "盈利升百分之五。", "盈利升5%。"))
     second = edited(api, models, ("Sales fell 8 per cent.", "銷售跌百分之八。", "銷售跌8%。"))
-    result, [s] = learn(api, models, second, PERCENT)
-    assert (result["new"], len(s["evidence"]), s["status"]) == (1, 2, "pending")
+    assert len(learn(api, models, first, PERCENT)[0]["evidence"]) == 2  # counted across projects
+    [s] = learn(api, models, second, PERCENT)
+    assert (len(s["evidence"]), s["status"]) == (2, "pending")
 
     def style(**data):
         return finish(api, start(api, "Rates rose.", style="Be brief.", **data))["style"]
@@ -279,7 +327,7 @@ def test_wording_needs_two_edits_then_reaches_new_projects_only_when_approved(ap
     api.post(f"/api/suggestions/{s['id']}", json={"status": "approved", "text": "Always write per cent as %."})
     assert style() == "Be brief.\nAlways write per cent as %."
     assert style(use_learned="false") == "Be brief."
-    assert learn(api, models, second, PERCENT)[0]["new"] == 0  # not asked again after it was edited and approved
+    assert [f["status"] for f in learn(api, models, second, PERCENT)] == ["approved"]  # not asked again
     api.post(f"/api/suggestions/{s['id']}", json={"status": "dismissed"})
     assert style() == "Be brief."
 
@@ -292,7 +340,7 @@ def test_approved_name_overrides_the_uploaded_list(api, models):
     p = finish(api, start(api, "Deep Wave won easily.", termbases=[base["id"]]))
     confirm(api, p["segments"][0], "「大浪」輕鬆勝出。")
     name = {"english": "Deep Wave", "chinese": "「大浪」", "type": "Horse"}
-    _, [s] = learn(api, models, p["id"], name)
+    [s] = learn(api, models, p["id"], name)
     assert (s["text"], s["replaces"]) == ("大浪", "深浪")
     api.post(f"/api/suggestions/{s['id']}", json={"status": "approved"})
 
@@ -306,12 +354,21 @@ def test_approved_name_overrides_the_uploaded_list(api, models):
     assert next(t for t in api.get("/api/termbases").json() if t["learned"])["terms"] == 0
 
 
+def test_a_word_is_required_only_when_every_confirmed_sentence_agrees(api, models):
+    pairs = [("The settlement was late.", "結算延遲。", "交收延遲。"), ("One settlement failed.", "一宗結算失敗。", "一宗交收失敗。")]
+    claim = WORDING | {"english": "settlement", "chinese": "交收"}
+    [s] = learn(api, models, edited(api, models, *pairs), claim)
+    assert (len(s["evidence"]), s["against"], s["soft"]) == (2, 0, 0)
+    [s] = learn(api, models, edited(api, models, ("They reached a settlement.", "他們達成結算。", "他們達成和解。")), claim)
+    assert (len(s["evidence"]), s["against"], s["soft"]) == (2, 1, 1)
+
+
 def test_claims_the_edits_do_not_prove_are_dropped(api, models):
-    p = edited(api, models, ("The settlement was late.", "結算延遲。", "交收延遲。"), ("One settlement failed.", "一宗結算失敗。", "一宗交收失敗。"),
-               ("They reached a settlement.", "他們達成結算。", "他們達成和解。"))
-    _, found = learn(
+    p = edited(api, models, ("The settlement was late.", "結算延遲。", "交收延遲。"))
+    found = learn(
         api, models, p,
-        WORDING | {"english": "settlement", "chinese": "交收"},  # one confirmed sentence uses another word
+        WORDING | {"english": "settlement", "chinese": "清算"},  # not what the person wrote
+        WORDING | {"english": "deal", "chinese": "交收"},  # not in the source
         {"english": "Silver Fern", "chinese": "銀蕨", "type": "Horse"},  # invented
         WORDING | {"kind": "style", "wrong": "結算", "chinese": "清算", "rule": "x"},  # not what the person wrote
         WORDING | {"kind": "style", "wrong": "結算", "chinese": "交收"},  # says nothing
@@ -322,7 +379,7 @@ def test_claims_the_edits_do_not_prove_are_dropped(api, models):
 def test_confirmed_names_count_without_an_edit_but_common_words_do_not(api, models):
     p = edited(api, models, ("The jockey rode Copper Lantern.", "騎師策騎銅燈籠。", "騎師策騎銅燈籠。"),
                ("Northern Quay is out.", "Northern Quay退出。", "Northern Quay退出。"))
-    _, found = learn(
+    found = learn(
         api, models, p, {"english": "Copper Lantern", "chinese": "銅燈籠", "type": "Horse"},
         {"english": "jockey", "chinese": "騎師", "type": "Jockey"},
         {"english": "Northern Quay", "chinese": "Northern Quay", "type": "Horse"},
@@ -332,7 +389,7 @@ def test_confirmed_names_count_without_an_edit_but_common_words_do_not(api, mode
 
 def test_two_versions_of_a_name_leave_one_approved(api, models):
     p = edited(api, models, ("Copper Lantern won.", "銅燈勝出。", "「銅燈籠」勝出。"), ("He beat Copper Lantern.", "牠擊敗銅燈。", "牠擊敗銅燈。"))
-    _, found = learn(api, models, p, *({"english": "Copper Lantern", "chinese": c, "type": "Horse"} for c in ("銅燈籠", "銅燈")))
+    found = learn(api, models, p, *({"english": "Copper Lantern", "chinese": c, "type": "Horse"} for c in ("銅燈籠", "銅燈")))
     ids = {s["text"]: s["id"] for s in found}
     assert {s["text"]: (len(s["evidence"]), s["against"]) for s in found} == {"銅燈籠": (1, 1), "銅燈": (1, 1)}
     for text in ("銅燈", "銅燈籠"):
@@ -342,12 +399,16 @@ def test_two_versions_of_a_name_leave_one_approved(api, models):
     assert [t["target"] for t in api.get(f"/api/termbases/{learned['id']}/terms").json()["terms"]] == ["銅燈籠"]
 
 
-def test_learning_survives_a_bad_answer_and_reports_an_outage(api, models):
-    p = edited(api, models, ("Rates rose.", "息率升。", "利率上升。"))
+def test_a_failed_lesson_is_shown_and_can_be_tried_again(api, models):
     models.proposals = "no idea"
-    assert api.post(f"/api/projects/{p}/suggestions").json() == {"confirmed": 1, "edits": 1, "new": 0}
+    p = edited(api, models, ("Rates rose.", "息率升。", "利率上升。"))
+    assert lessons(api, p) == ["failed"]
     models.up = False
-    assert api.post(f"/api/projects/{p}/suggestions").status_code == 502
+    api.post(f"/api/projects/{p}/suggestions")
+    assert lessons(api, p) == ["failed"]
+    models.up, models.proposals = True, [WORDING | {"english": "Rates", "chinese": "利率"}]
+    api.post(f"/api/projects/{p}/suggestions")
+    assert (lessons(api, p), len(api.get("/api/suggestions").json())) == (["done"], 1)
 
 
 def test_second_edit_still_logs_the_machine_text(api):

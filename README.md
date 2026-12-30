@@ -39,7 +39,7 @@ docker compose exec ollama ollama pull inkling-2-mini
 | Quality score | A second model lists errors, and code works out the score |
 | Accuracy | Similarity (chrF) and name matches against a person's translation, when you upload one |
 | Review workflow | Confirm, edit, reject with a reason, or ask for a new translation |
-| Learning from edits | Your confirmed edits lead to suggested names and style rules. You approve each one |
+| Learning from edits | Each confirmed edit is compared with the machine's draft and leads to suggested names, wording and style rules. You approve each one |
 | Exchange formats | TMX in and out, XLIFF out, original file type out, feedback CSV |
 
 ## How a document moves
@@ -70,10 +70,19 @@ A horse, jockey, trainer or race keeps its English name unless a list, a similar
 
 ## Learning from your edits
 
-1. Confirm sentences in a project, with your corrections, then press "Learn from my edits".
-2. The model proposes names, fixed terms and style rules. Code keeps only those that the text proves: a name needs one confirmed sentence, anything else needs two edited ones. A fixed term is dropped if any confirmed sentence translates it differently.
-3. Approve, reword or dismiss each one on the Suggestions page. Approved names override other lists.
-4. New projects use approved suggestions unless you untick them. Existing projects keep their style rules.
+1. Confirm a sentence. If you changed it, its panel shows the machine's text beside yours with the differences marked.
+2. In the background, the model proposes what to learn: names, wording and style rules. Code keeps only those that the confirmed text proves. One edit is enough, and it is marked "Seen once".
+3. Approve, reword or dismiss each lesson, in the sentence's panel or on the Suggestions page.
+4. New projects use approved lessons unless you untick them. Existing projects keep their style rules.
+
+| Lesson | When approved |
+|---|---|
+| Horse, jockey, trainer or race | Joins a term list that overrides your other lists. The name is required |
+| Required term: the same wording in at least two edits, and no confirmed sentence that differs | Joins the same list. The wording is required |
+| Preferred wording: anything less certain | The model is told to prefer it, only in sentences with that English. Nothing enforces it |
+| Style rule | Joins the house style of new projects |
+
+Editing or reopening the sentence removes a waiting lesson that rests on it alone.
 
 To test the benefit, translate a new article twice, with and without approved suggestions. Leave translation memory off both times, then upload your own version to each project to compare similarity and names.
 

@@ -28,7 +28,7 @@ def chrf(output: str, reference: str) -> float:
 
 def compare(output: str, reference: str, sources: list[str], terms: TermIndex) -> dict:
     """Whole documents, because people merge and split sentences when they translate."""
-    names = {h.term.source: h.allowed for s in sources for h in terms.find(s)}
+    names = {h.term.source: h.allowed for s in sources for h in terms.find(s) if not h.term.soft}
     expected = {source: allowed for source, allowed in names.items() if any(a in reference for a in allowed)}
     missing = [source for source, allowed in expected.items() if not any(a in output for a in allowed)]
     return {"similarity": round(chrf(output, reference), 1), "names": len(expected), "missing_names": missing}
