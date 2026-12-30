@@ -1,0 +1,318 @@
+"""HTTP API and static UI."""
+
+import csv
+import io
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import quote
+
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import config as config_module
+from .accuracy import compare
+from .db import Store, load_issues
+from .documents import DocumentError, export_xliff, join_sentences, read_units, split_sentences, write_units
+from .domain import Decision, Origin, Stage, TargetLang, needs_human
+from .llm import Client, LLMError
+from .pipeline import Pipeline, Worker
+from .qa import check, mixed_terms
+from .terms import LEVELS, TermFileError, parse_termbase
+from .tm import analyse, export_tmx, parse_tmx
+
+MAX_UPLOAD = 20 * 1024 * 1024
+PAGE = 200
+
+
+class DecisionIn(BaseModel):
+    action: Literal["confirm", "reject", "reopen"]
+    target: str
+    reason: str = ""
+
+
+class RetranslateIn(BaseModel):
+    instruction: str = ""
+
+
+def _read(upload: UploadFile) -> bytes:
+    data = upload.file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "The file is larger than 20 MB.")
+    return data
+
+
+def _download(data: bytes, filename: str, media_type: str) -> Response:
+    return Response(data, media_type=media_type, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+    })
+
+
+def create_app(config: config_module.Config | None = None, client: Client | None = None) -> FastAPI:
+    config = config or config_module.load()
+    store = Store(config.db_path)
+    client = client or Client(config)
+    worker = Worker(store, Pipeline(store, client))
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        worker.start()
+        yield
+        worker.stop()
+
+    app = FastAPI(title="Translation PoC", lifespan=lifespan)
+
+    def get_project(project_id: int) -> dict:
+        project = store.one("SELECT * FROM project WHERE id=?", project_id)
+        if project is None:
+            raise HTTPException(404, "Project not found.")
+        return project
+
+    def get_segment(segment_id: int) -> tuple[dict, dict]:
+        segment = store.one("SELECT * FROM segment WHERE id=?", segment_id)
+        if segment is None:
+            raise HTTPException(404, "Segment not found.")
+        return segment, get_project(segment["project_id"])
+
+    def requeue(project_id: int) -> None:
+        # A running project keeps its status. The worker checks for leftovers when it finishes.
+        store.run("UPDATE project SET status='queued', error='' WHERE id=? AND status<>'running'", project_id)
+        worker.wake()
+
+    @app.get("/api/status")
+    def status():
+        try:
+            models, error = client.models(), ""
+        except LLMError as e:
+            models, error = [], str(e)
+        return {
+            "models": models, "error": error, "base_url": config.llm_base_url,
+            "translator": config.translator_model, "reviewer": config.reviewer_model,
+        }
+
+    @app.get("/api/projects")
+    def projects():
+        return store.rows("""
+            SELECT p.id, p.name, p.filename, p.lang, p.translator, p.reviewer, p.status, p.error, p.created_at,
+              COUNT(s.id) AS segments, SUM(s.stage='done') AS processed, SUM(s.decision='confirmed') AS confirmed,
+              ROUND(AVG(CASE WHEN s.stage='done' THEN s.score END)) AS average_score
+            FROM project p LEFT JOIN segment s ON s.project_id=p.id GROUP BY p.id ORDER BY p.id DESC""")
+
+    @app.post("/api/projects", status_code=201)
+    def create_project(
+        name: Annotated[str, Form()] = "", text: Annotated[str, Form()] = "",
+        lang: Annotated[TargetLang, Form()] = TargetLang.TRADITIONAL_HK,
+        translator: Annotated[str, Form()] = "", reviewer: Annotated[str, Form()] = "",
+        style: Annotated[str, Form()] = "",
+        termbases: Annotated[list[int], Form()] = [],
+        file: Annotated[UploadFile | None, File()] = None,
+    ):
+        if file and file.filename:
+            filename, content = Path(file.filename).name, _read(file)
+        elif text.strip():
+            filename, content = "pasted-text.txt", text.encode()
+        else:
+            raise HTTPException(422, "Upload a file or paste some text.")
+        try:
+            units = read_units(filename, content)
+        except DocumentError as e:
+            raise HTTPException(422, str(e)) from e
+        segments = [(i, sentence) for i, unit in enumerate(units) for sentence in split_sentences(unit)]
+        if not segments:
+            raise HTTPException(422, "The document has no text.")
+        known = {t["id"] for t in store.rows("SELECT id FROM termbase")}
+        project_id = store.create_project(
+            name.strip() or filename, filename, content, lang.value,
+            translator or config.translator_model, reviewer, style.strip(),
+            analyse([s for _, s in segments], store.memory(lang.value)),
+            sorted(known & set(termbases)), segments,
+        )
+        worker.wake()
+        return {"id": project_id}
+
+    @app.get("/api/projects/{project_id}")
+    def project_detail(project_id: int):
+        project = get_project(project_id)
+        terms = store.term_index(project_id)
+        rows = store.segments(project_id)
+        hits = {s["id"]: terms.find(s["source"]) for s in rows}
+        mixed = mixed_terms([(s["id"], s["target"], hits[s["id"]]) for s in rows])
+        segments = []
+        for s in rows:
+            issues = load_issues(s["issues"]) + mixed.get(s["id"], [])
+            segments.append({
+                **{k: s[k] for k in ("id", "ord", "unit", "source", "target", "origin", "match_percent",
+                                     "stage", "decision", "score")},
+                "issues": issues,
+                "needs_human": s["stage"] == Stage.DONE and s["decision"] == Decision.PENDING and needs_human(issues),
+                "terms": [
+                    {"text": h.text, "allowed": h.allowed, "termbase": h.term.termbase, "dnt": h.term.dnt}
+                    for h in hits[s["id"]]
+                ],
+            })
+        return {
+            **{k: project[k] for k in ("id", "name", "filename", "lang", "translator", "reviewer", "style", "status", "error")},
+            "analysis": json.loads(project["analysis"]), "segments": segments,
+            "accuracy": compare("".join(s["target"] for s in rows), project["reference"], [s["source"] for s in rows], terms)
+            if project["reference"] else None,
+        }
+
+    @app.post("/api/projects/{project_id}/reference")
+    def set_reference(project_id: int, file: Annotated[UploadFile, File()]):
+        get_project(project_id)
+        try:
+            text = "\n".join(read_units(file.filename or "", _read(file))).strip()
+        except DocumentError as e:
+            raise HTTPException(422, str(e)) from e
+        if not text:
+            raise HTTPException(422, "The document has no text.")
+        store.run("UPDATE project SET reference=? WHERE id=?", text, project_id)
+        return {"ok": True}
+
+    @app.post("/api/projects/{project_id}/retry")
+    def retry(project_id: int):
+        get_project(project_id)
+        requeue(project_id)
+        return {"ok": True}
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: int):
+        get_project(project_id)
+        store.run("DELETE FROM project WHERE id=?", project_id)
+        return {"ok": True}
+
+    @app.post("/api/segments/{segment_id}/decision")
+    def decide(segment_id: int, body: DecisionIn):
+        segment, project = get_segment(segment_id)
+        target = " ".join(body.target.split())
+        if body.action == "confirm" and not target:
+            raise HTTPException(422, "Write a translation before you confirm.")
+        edited = target != segment["target"]
+        lang = TargetLang(project["lang"])
+        issues, points, origin = load_issues(segment["issues"]), segment["score"], segment["origin"]
+        if edited:
+            # The reviewer scored the old text, so its findings and score no longer apply.
+            issues = check(segment["source"], target, lang, store.term_index(project["id"]).find(segment["source"]))
+            points, origin = None, Origin.HUMAN.value
+        decision, action = {
+            "confirm": (Decision.CONFIRMED, "edited" if edited else "accepted"),
+            "reject": (Decision.REJECTED, "rejected"),
+            "reopen": (Decision.PENDING, "reopened"),
+        }[body.action]
+        if not store.decide(segment, project, target, decision, origin, issues, points, action, body.reason.strip()):
+            raise HTTPException(409, "The model is still working on this segment.")
+        if decision == Decision.CONFIRMED:
+            propagate(project, segment, target, issues)
+        return {"ok": True}
+
+    def propagate(project: dict, segment: dict, target: str, issues) -> None:
+        """Fill identical, undecided sentences with the confirmed translation, as Trados does."""
+        for s in store.segments(project["id"], Stage.DONE):
+            same = s["source"] == segment["source"] and s["id"] != segment["id"]
+            if same and s["decision"] == Decision.PENDING:
+                store.set_stage(s["id"], Stage.DONE, target=target, origin=Origin.REPEAT.value,
+                                issues=[i for i in issues if i.by == "check"], score=None)
+
+    @app.post("/api/segments/{segment_id}/retranslate")
+    def retranslate(segment_id: int, body: RetranslateIn):
+        _, project = get_segment(segment_id)
+        changed = store.run(
+            "UPDATE segment SET stage='new', decision='pending', score=NULL, issues='[]', instruction=? "
+            "WHERE id=? AND stage='done'",
+            body.instruction.strip() or "Translate it differently.", segment_id,
+        )
+        if not changed:
+            raise HTTPException(409, "The model is still working on this segment.")
+        requeue(project["id"])
+        return {"ok": True}
+
+    @app.get("/api/projects/{project_id}/export/{kind}")
+    def export(project_id: int, kind: Literal["document", "xliff"]):
+        project = get_project(project_id)
+        segments = store.segments(project_id)
+        path = Path(project["filename"])
+        if kind == "xliff":
+            return _download(
+                export_xliff(project["filename"], project["lang"], segments),
+                f"{path.stem}.{project['lang']}.xlf", "application/xliff+xml",
+            )
+        units: dict[int, list[str]] = {}
+        for s in segments:
+            usable = s["target"] and s["decision"] != Decision.REJECTED
+            units.setdefault(s["unit"], []).append(s["target"] if usable else s["source"])
+        data = write_units(project["filename"], project["content"], {i: join_sentences(p) for i, p in units.items()})
+        return _download(data, f"{path.stem}.{project['lang']}{path.suffix}", "application/octet-stream")
+
+    @app.get("/api/termbases")
+    def termbases():
+        return store.rows("""SELECT b.*, COUNT(t.id) AS terms FROM termbase b
+            LEFT JOIN term t ON t.termbase_id=b.id GROUP BY b.id ORDER BY b.name""")
+
+    @app.get("/api/termbases/{termbase_id}/terms")
+    def terms(termbase_id: int, q: str = ""):
+        where = ("termbase_id=? AND (instr(lower(source), lower(?)) OR instr(lower(aliases), lower(?)) "
+                 "OR instr(target, ?) OR instr(japanese, ?))")
+        args = (termbase_id, q, q, q, q)
+        total = store.one(f"SELECT COUNT(*) AS n FROM term WHERE {where}", *args)["n"]
+        rows = store.rows(f"SELECT * FROM term WHERE {where} ORDER BY source LIMIT {PAGE}", *args)
+        return {"total": total, "terms": [{**r, "aliases": json.loads(r["aliases"]), "accepted": json.loads(r["accepted"])} for r in rows]}
+
+    @app.post("/api/termbases", status_code=201)
+    def upload_termbase(
+        name: Annotated[str, Form()], level: Annotated[Literal[LEVELS], Form()], file: Annotated[UploadFile, File()],
+    ):
+        if not name.strip():
+            raise HTTPException(422, "Give the list a name.")
+        try:
+            parsed = parse_termbase(file.filename or "", _read(file))
+        except TermFileError as e:
+            raise HTTPException(422, str(e)) from e
+        store.add_termbase(name.strip(), level, parsed.terms)
+        return {"terms": len(parsed.terms), "warnings": parsed.warnings}
+
+    @app.delete("/api/termbases/{termbase_id}")
+    def delete_termbase(termbase_id: int):
+        if not store.delete_termbase(termbase_id):
+            raise HTTPException(404, "Term list not found.")
+        return {"ok": True}
+
+    @app.get("/api/tm")
+    def search_memory(lang: TargetLang = TargetLang.TRADITIONAL_HK, q: str = ""):
+        where = "lang=? AND (instr(lower(source), lower(?)) OR instr(target, ?))"
+        total = store.one(f"SELECT COUNT(*) AS n FROM tm_unit WHERE {where}", lang.value, q, q)["n"]
+        units = store.rows(
+            f"SELECT source, target, updated_at FROM tm_unit WHERE {where} ORDER BY updated_at DESC LIMIT {PAGE}",
+            lang.value, q, q,
+        )
+        return {"total": total, "units": units}
+
+    @app.post("/api/tm/import")
+    def import_memory(lang: Annotated[TargetLang, Form()], file: Annotated[UploadFile, File()]):
+        try:
+            units = parse_tmx(_read(file), lang.value)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(422, "This is not a readable TMX file.") from e
+        store.remember(units, lang.value)
+        return {"imported": len(units)}
+
+    @app.get("/api/tm/export")
+    def export_memory(lang: TargetLang = TargetLang.TRADITIONAL_HK):
+        return _download(export_tmx(store.tm_units(lang.value), lang.value), f"memory.{lang.value}.tmx", "application/xml")
+
+    @app.get("/api/feedback/export")
+    def export_feedback():
+        rows = store.rows("SELECT * FROM feedback ORDER BY id")
+        out = io.StringIO()
+        columns = ["id", "created_at", "project", "translator", "reviewer", "source", "machine_target",
+                   "final_target", "score", "action", "reason"]
+        writer = csv.DictWriter(out, columns)
+        writer.writeheader()
+        writer.writerows(rows)
+        return _download(out.getvalue().encode("utf-8-sig"), "feedback.csv", "text/csv")
+
+    app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="ui")
+    return app

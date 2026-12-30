@@ -1,0 +1,34 @@
+"""Compare a translation with a person's version of the same document."""
+
+from collections import Counter
+
+from .terms import TermIndex
+
+ORDERS = range(1, 7)
+BETA2 = 4  # recall counts more than precision, the chrF2 standard
+
+
+def chrf(output: str, reference: str) -> float:
+    """chrF2: how much of the text's character sequences agree, 0 to 100. Works without word breaks."""
+    output, reference = "".join(output.split()), "".join(reference.split())
+    precisions, recalls = [], []
+    for n in ORDERS:
+        ours = Counter(output[i:i + n] for i in range(len(output) - n + 1))
+        theirs = Counter(reference[i:i + n] for i in range(len(reference) - n + 1))
+        if not ours or not theirs:
+            continue
+        shared = (ours & theirs).total()
+        precisions.append(shared / ours.total())
+        recalls.append(shared / theirs.total())
+    if not precisions:
+        return 0.0
+    p, r = sum(precisions) / len(precisions), sum(recalls) / len(recalls)
+    return 100 * (1 + BETA2) * p * r / (BETA2 * p + r) if p + r else 0.0
+
+
+def compare(output: str, reference: str, sources: list[str], terms: TermIndex) -> dict:
+    """Whole documents, because people merge and split sentences when they translate."""
+    names = {h.term.source: h.allowed for s in sources for h in terms.find(s)}
+    expected = {source: allowed for source, allowed in names.items() if any(a in reference for a in allowed)}
+    missing = [source for source, allowed in expected.items() if not any(a in output for a in allowed)]
+    return {"similarity": round(chrf(output, reference), 1), "names": len(expected), "missing_names": missing}

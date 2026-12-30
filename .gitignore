@@ -1,0 +1,10 @@
+.env
+data/
+__pycache__/
+.pytest_cache/
+.venv/
+samples/private/
+*.db
+*.db-*
+samples-racing/
+names/

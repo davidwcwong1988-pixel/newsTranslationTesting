@@ -1,0 +1,233 @@
+"""Drive the real HTTP API and worker against a scripted model server."""
+
+import json
+import time
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Config
+from app.llm import Client
+from app.main import create_app
+
+
+class FakeModels:
+    """Answers like an OpenAI-compatible server. `translate`, `fix` and `errors` set the replies."""
+
+    def __init__(self):
+        self.calls, self.up, self.can_think = [], True, True
+        self.translate, self.fix, self.errors = {}, {}, {}
+        self.cut_off, self.systems = set(), []
+        self.on_call = lambda: None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if not self.up:
+            raise httpx.ConnectError("down")
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "translator"}, {"id": "reviewer"}]})
+        body = json.loads(request.content)
+        if "reasoning_effort" in body and not self.can_think:
+            return httpx.Response(400, json={"error": {"message": "model does not support thinking"}})
+        user = body["messages"][1]["content"]
+        source = user.split("<source>")[1].split("</source>")[0]
+        fixing = "Problems to fix" in user
+        self.on_call()
+        self.calls.append((body["model"], "fix" if fixing else "run", source, user))
+        self.systems.append(body["messages"][0]["content"])
+        if body["model"] == "reviewer":
+            target = user.split("<translation>")[1].split("</translation>")[0]
+            answer = self.errors.get(target, {"errors": []})
+            text = answer if isinstance(answer, str) else json.dumps(answer)
+        else:
+            text = (self.fix if fixing else self.translate).get(source, "這是一句正確的中文翻譯")
+        reason = "length" if source in self.cut_off else "stop"
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}, "finish_reason": reason}]})
+
+
+@pytest.fixture
+def models():
+    return FakeModels()
+
+
+@pytest.fixture
+def config(tmp_path):
+    return Config(str(tmp_path / "a.db"), "http://llm/v1", "k", "translator", "reviewer", "none", "low", 5)
+
+
+@pytest.fixture
+def api(models, config):
+    with TestClient(create_app(config, Client(config, httpx.MockTransport(models)))) as client:
+        yield client
+
+
+def start(api, text, **data) -> int:
+    r = api.post("/api/projects", data={"text": text, "reviewer": "reviewer", **data})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def finish(api, project_id, status="ready") -> dict:
+    for _ in range(200):
+        project = api.get(f"/api/projects/{project_id}").json()
+        if project["status"] == status:
+            return project
+        time.sleep(0.02)
+    raise AssertionError(project)
+
+
+def test_error_is_fixed_once_and_rescored(api, models):
+    models.translate["Rates rose."] = "利率下跌。"
+    models.fix["Rates rose."] = "利率上升。"
+    models.errors["利率下跌。"] = {"errors": [{"category": "mistranslation", "severity": "critical", "explanation": "rose"}]}
+    s = finish(api, start(api, "Rates rose."))["segments"][0]
+    assert (s["target"], s["score"], s["origin"], s["issues"]) == ("利率上升。", 100, "llm_fixed", [])
+
+
+def test_worse_fix_is_discarded(api, models):
+    models.translate["Rates rose."] = "利率變。"
+    models.fix["Rates rose."] = ""
+    models.errors["利率變。"] = {"errors": [{"category": "other", "severity": "major", "explanation": "vague"}]}
+    s = finish(api, start(api, "Rates rose."))["segments"][0]
+    assert (s["target"], s["score"], s["needs_human"]) == ("利率變。", 90, True)
+
+
+def test_each_model_finishes_the_document_before_the_next_loads(api, models):
+    finish(api, start(api, "One came. Two went."))
+    assert [c[0] for c in models.calls] == ["translator", "translator", "reviewer", "reviewer"]
+
+
+def test_unreadable_review_gives_no_score(api, models):
+    models.translate["Rates rose."] = "利率上升。"
+    models.errors["利率上升。"] = "looks good!"
+    s = finish(api, start(api, "Rates rose."))["segments"][0]
+    assert (s["score"], s["needs_human"]) == (None, True)
+
+
+def test_confirmed_edit_is_reused_and_logged(api, models):
+    first = finish(api, start(api, "Rates rose. Rates rose."))
+    a, b = first["segments"]
+    assert b["origin"] == "repeat"
+    r = api.post(f"/api/segments/{a['id']}/decision", json={"action": "confirm", "target": "息率上升。", "reason": "house style"})
+    assert r.status_code == 200
+    a, b = api.get(f"/api/projects/{first['id']}").json()["segments"]
+    assert (a["decision"], a["score"], b["target"], b["decision"]) == ("confirmed", None, "息率上升。", "pending")
+
+    calls = len(models.calls)
+    s = finish(api, start(api, "Rates rose."))["segments"][0]
+    assert (s["target"], s["origin"], len(models.calls)) == ("息率上升。", "tm", calls)
+    log = api.get("/api/feedback/export").text
+    assert "house style" in log and "edited" in log
+
+
+def test_server_outage_keeps_progress(api, models):
+    models.up = False
+    project_id = start(api, "Rates rose.")
+    assert "did not answer" in finish(api, project_id, "failed")["error"]
+    models.up = True
+    api.post(f"/api/projects/{project_id}/retry")
+    assert finish(api, project_id)["segments"][0]["score"] == 100
+
+
+def test_models_that_cannot_think_still_work(api, models):
+    models.can_think = False
+    assert finish(api, start(api, "Rates rose."))["segments"][0]["score"] == 100
+
+
+def test_deleting_a_running_project_frees_the_model(api, models):
+    def delete_first():
+        models.on_call = lambda: None
+        api.delete("/api/projects/1")
+    models.on_call = delete_first
+    start(api, "One came. Two went. Three stayed.")
+    finish(api, start(api, "Rates rose."))
+    assert [c[2] for c in models.calls] == ["One came.", "Rates rose.", "Rates rose."]
+
+
+def test_ids_are_not_reused_after_delete(api):
+    first = start(api, "Rates rose.")
+    old = finish(api, first)["segments"][0]["id"]
+    api.delete(f"/api/projects/{first}")
+    second = start(api, "Rates rose.")
+    assert second != first and finish(api, second)["segments"][0]["id"] != old
+
+
+def test_cut_off_answer_reaches_a_person(api, models):
+    models.cut_off = {"Rates rose."}
+    s = finish(api, start(api, "Rates rose.", reviewer=""))["segments"][0]
+    assert (s["target"], s["needs_human"]) == ("", True)
+
+
+def test_restart_resumes_without_repeating_work(models, config):
+    def app():
+        return TestClient(create_app(config, Client(config, httpx.MockTransport(models))))
+    models.errors["壞"] = {"errors": []}
+    with app() as api:
+        project_id = start(api, "Rates rose.")
+        finish(api, project_id)
+    import sqlite3
+    with sqlite3.connect(config.db_path) as c:
+        c.execute("UPDATE project SET status='running'")
+        c.execute("UPDATE segment SET stage='translated', score=NULL")
+    models.calls.clear()
+    with app() as api:
+        assert finish(api, project_id)["segments"][0]["score"] == 100
+    assert [c[0] for c in models.calls] == ["reviewer"]
+
+
+def test_reject_then_translate_again_uses_the_instruction(api, models):
+    project = finish(api, start(api, "Rates rose."))
+    sid = project["segments"][0]["id"]
+    api.post(f"/api/segments/{sid}/decision", json={"action": "reject", "target": project["segments"][0]["target"]})
+    assert api.get(f"/api/projects/{project['id']}/export/document").text == "Rates rose."
+    api.post(f"/api/segments/{sid}/retranslate", json={"instruction": "Use 息率"})
+    s = finish(api, project["id"])["segments"][0]
+    assert s["decision"] == "pending" and any("Use 息率" in c[3] for c in models.calls)
+
+
+def test_terms_reach_the_model_and_the_check(api, models):
+    csv = "English,Chinese\nsettlement,交收\n".encode()
+    r = api.post("/api/termbases", data={"name": "Fin", "level": "company"}, files={"file": ("t.csv", csv)})
+    assert r.json()["terms"] == 1
+    tid = api.get("/api/termbases").json()[0]["id"]
+    models.translate["The settlement is late."] = "和解延遲了。"
+    models.fix["The settlement is late."] = "交收延遲了。"
+    s = finish(api, start(api, "The settlement is late.", termbases=[tid]))["segments"][0]
+    assert (s["target"], s["score"]) == ("交收延遲了。", 100)
+    assert "settlement: 交收" in models.calls[0][3]
+
+
+def test_reference_gives_an_accuracy_result(api):
+    project = finish(api, start(api, "Rates rose."))
+    assert project["accuracy"] is None
+    r = api.post(f"/api/projects/{project['id']}/reference", files={"file": ("ref.txt", project["segments"][0]["target"].encode())})
+    assert r.status_code == 200
+    assert api.get(f"/api/projects/{project['id']}").json()["accuracy"]["similarity"] == 100
+
+
+def test_house_style_reaches_both_models(api, models):
+    finish(api, start(api, "Rates rose.", style="Use short sentences"))
+    assert len(models.systems) == 2 and all("Use short sentences" in s for s in models.systems)
+
+
+def test_database_from_the_first_version_still_opens(models, config):
+    import sqlite3
+
+    from app.db import SCHEMA
+    with sqlite3.connect(config.db_path) as c:
+        c.executescript(SCHEMA.replace(" style TEXT NOT NULL DEFAULT '',", "").replace("  reference TEXT NOT NULL DEFAULT '',\n", ""))
+    with TestClient(create_app(config, Client(config, httpx.MockTransport(models)))) as api:
+        finish(api, start(api, "Rates rose.", style="x"))
+
+
+def test_exports(api):
+    project_id = start(api, "Rates rose.\n\nThey fell.")
+    finish(api, project_id)
+    assert api.get(f"/api/projects/{project_id}/export/document").text.count("\n") == 2
+    assert "trans-unit" in api.get(f"/api/projects/{project_id}/export/xliff").text
+
+
+def test_bad_uploads_get_a_clear_message(api):
+    assert api.post("/api/projects", data={"text": " "}).status_code == 422
+    r = api.post("/api/projects", files={"file": ("a.docx", b"nope")})
+    assert (r.status_code, r.json()["detail"]) == (422, "This is not a readable .docx file.")
