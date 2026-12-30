@@ -36,6 +36,7 @@ class Origin(StrEnum):
     TM = "tm"
     REPEAT = "repeat"
     LLM = "llm"
+    SAVED = "saved"  # the model's earlier answer to the same request
     LLM_FIXED = "llm_fixed"
     HUMAN = "human"
 

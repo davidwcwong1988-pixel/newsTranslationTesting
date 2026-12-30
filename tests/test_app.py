@@ -8,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Config
-from app.llm import Client
 from app.main import create_app
 
 
@@ -63,7 +62,7 @@ def config(tmp_path):
 
 @pytest.fixture
 def api(models, config):
-    with TestClient(create_app(config, Client(config, httpx.MockTransport(models)))) as client:
+    with TestClient(create_app(config, httpx.MockTransport(models))) as client:
         yield client
 
 
@@ -166,10 +165,10 @@ def test_cut_off_answer_reaches_a_person(api, models):
 
 def test_restart_resumes_without_repeating_work(models, config):
     def app():
-        return TestClient(create_app(config, Client(config, httpx.MockTransport(models))))
+        return TestClient(create_app(config, httpx.MockTransport(models)))
     models.errors["壞"] = {"errors": []}
     with app() as api:
-        project_id = start(api, "Rates rose.")
+        project_id = start(api, "Rates rose.", use_drafts="false")
         finish(api, project_id)
     import sqlite3
     with sqlite3.connect(config.db_path) as c:
@@ -223,7 +222,7 @@ def test_database_from_the_first_version_still_opens(models, config):
     with sqlite3.connect(config.db_path) as c:
         c.executescript(SCHEMA.replace(" style TEXT NOT NULL DEFAULT '',", "").replace("  reference TEXT NOT NULL DEFAULT '', use_memory INTEGER NOT NULL DEFAULT 1,\n", "")
                         .replace("  draft TEXT NOT NULL DEFAULT '', candidate", "  candidate").replace(",\n  segment_id INTEGER NOT NULL DEFAULT 0", ""))
-    with TestClient(create_app(config, Client(config, httpx.MockTransport(models)))) as api:
+    with TestClient(create_app(config, httpx.MockTransport(models))) as api:
         finish(api, start(api, "Rates rose.", style="x"))
 
 
@@ -362,4 +361,76 @@ def test_second_edit_still_logs_the_machine_text(api):
 def test_memory_can_be_left_out(api):
     s = finish(api, start(api, "Rates rose."))["segments"][0]
     confirm(api, s, "息率上升。")
-    assert finish(api, start(api, "Rates rose.", use_memory="false"))["segments"][0]["origin"] == "llm"
+    assert finish(api, start(api, "Rates rose.", use_memory="false"))["segments"][0]["origin"] == "saved"
+
+
+def asked(models):
+    """The sentences sent to each model since the last look."""
+    calls = [(model, source) for model, _, source, _ in models.calls]
+    models.calls.clear()
+    return calls
+
+
+def test_an_unchanged_article_reuses_every_saved_answer(api, models):
+    models.errors["利率下跌。"] = {"errors": [{"category": "mistranslation", "severity": "critical", "explanation": "rose"}]}
+    models.translate["Rates rose."], models.fix["Rates rose."] = "利率下跌。", "利率上升。"
+    first = finish(api, start(api, "Rates rose. Shares fell."))["segments"]
+    assert len(asked(models)) == 6  # two drafts, two reviews, one fix and its review
+    again = finish(api, start(api, "Rates rose. Shares fell."))["segments"]
+    assert asked(models) == []
+    assert [(s["target"], s["score"]) for s in again] == [(s["target"], s["score"]) for s in first]
+    assert [s["origin"] for s in again] == ["llm_fixed", "saved"]
+
+
+def test_only_sentences_with_a_changed_input_are_asked_again(api, models):
+    text = "Amber Kite won. Rates rose. Shares fell."
+    finish(api, start(api, text))
+    asked(models)
+    models.translate["Amber Kite won."] = "「琥珀風箏」勝出。"
+    csv = "English,Chinese,Type\nAmber Kite,琥珀風箏,Horse\n".encode()
+    api.post("/api/termbases", data={"name": "horses", "level": "company"}, files={"file": ("h.csv", csv)})
+    lists = [t["id"] for t in api.get("/api/termbases").json()]
+    project = finish(api, start(api, text, termbases=lists))
+    assert asked(models) == [("translator", "Amber Kite won."), ("reviewer", "Amber Kite won.")]
+    assert [s["origin"] for s in project["segments"]] == ["llm", "saved", "saved"]
+    finish(api, start(api, text, termbases=lists, style="Be brief."))
+    assert len(asked(models)) == 6  # the style applies to every sentence
+
+
+def test_a_request_for_a_new_translation_never_gets_a_saved_one(api, models):
+    project = finish(api, start(api, "Rates rose."))
+    for wording in ("息率上升。", "息口向上。"):
+        models.translate["Rates rose."] = wording
+        api.post(f"/api/segments/{project['segments'][0]['id']}/retranslate", json={"instruction": "Shorter."})
+        assert finish(api, project["id"])["segments"][0]["target"] == wording
+
+
+def test_saved_answers_can_be_skipped_and_the_newest_wins(api, models):
+    finish(api, start(api, "Rates rose."))
+    models.translate["Rates rose."] = "息率上升。"
+    assert finish(api, start(api, "Rates rose.", use_drafts="false"))["segments"][0]["target"] == "息率上升。"
+    asked(models)
+    assert finish(api, start(api, "Rates rose."))["segments"][0]["target"] == "息率上升。"
+    assert asked(models) == []
+
+
+def test_unusable_answers_are_not_saved(api, models):
+    models.cut_off.add("Rates rose.")
+    finish(api, start(api, "Rates rose."))
+    models.cut_off.clear()
+    models.errors["利率上升。"], models.translate["Rates rose."] = "looks good!", "利率上升。"
+    assert finish(api, start(api, "Rates rose."))["segments"][0]["score"] is None
+    models.errors.clear()
+    s = finish(api, start(api, "Rates rose."))["segments"][0]
+    assert (s["target"], s["origin"], s["score"]) == ("利率上升。", "saved", 100)
+
+
+def test_names_without_chinese_are_explained_to_both_models_and_the_person(api, models):
+    csv = "English,Chinese,Japanese,Type\nAmber Kite,,アンバーカイト,Horse\n".encode()
+    api.post("/api/termbases", data={"name": "horses", "level": "company"}, files={"file": ("h.csv", csv)})
+    lists = [t["id"] for t in api.get("/api/termbases").json()]
+    models.translate["Then Amber Kite won."] = "其後Amber Kite勝出。"
+    s = finish(api, start(api, "Then Amber Kite won.", termbases=lists))["segments"][0]
+    assert all("English name" in system for system in models.systems)
+    assert (s["needs_human"], s["score"], s["terms"]) == (False, 100, [])
+    assert "stays in English" in s["issues"][0]["message"]

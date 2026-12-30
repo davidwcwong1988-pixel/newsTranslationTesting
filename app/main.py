@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -56,10 +57,10 @@ def _download(data: bytes, filename: str, media_type: str) -> Response:
     })
 
 
-def create_app(config: config_module.Config | None = None, client: Client | None = None) -> FastAPI:
+def create_app(config: config_module.Config | None = None, transport: httpx.BaseTransport | None = None) -> FastAPI:
     config = config or config_module.load()
     store = Store(config.db_path)
-    client = client or Client(config)
+    client = Client(config, store, transport)
     worker = Worker(store, Pipeline(store, client))
 
     @asynccontextmanager
@@ -114,6 +115,7 @@ def create_app(config: config_module.Config | None = None, client: Client | None
         style: Annotated[str, Form()] = "",
         termbases: Annotated[list[int], Form()] = [],
         use_learned: Annotated[bool, Form()] = True, use_memory: Annotated[bool, Form()] = True,
+        use_drafts: Annotated[bool, Form()] = True,
         file: Annotated[UploadFile | None, File()] = None,
     ):
         if file and file.filename:
@@ -139,7 +141,7 @@ def create_app(config: config_module.Config | None = None, client: Client | None
             name.strip() or filename, filename, content, lang.value,
             translator or config.translator_model, reviewer, "\n".join(filter(None, rules)),
             analyse([s for _, s in segments], memory),
-            sorted(chosen), segments, use_memory,
+            sorted(chosen), segments, use_memory, use_drafts,
         )
         worker.wake()
         return {"id": project_id}
@@ -161,7 +163,7 @@ def create_app(config: config_module.Config | None = None, client: Client | None
                 "needs_human": s["stage"] == Stage.DONE and s["decision"] == Decision.PENDING and needs_human(issues),
                 "terms": [
                     {"text": h.text, "allowed": h.allowed, "termbase": h.term.termbase, "dnt": h.term.dnt}
-                    for h in hits[s["id"]]
+                    for h in hits[s["id"]] if h.allowed
                 ],
             })
         return {

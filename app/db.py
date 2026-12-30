@@ -16,7 +16,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS project (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, filename TEXT NOT NULL, content BLOB NOT NULL,
   lang TEXT NOT NULL, translator TEXT NOT NULL, reviewer TEXT NOT NULL, style TEXT NOT NULL DEFAULT '',
-  reference TEXT NOT NULL DEFAULT '', use_memory INTEGER NOT NULL DEFAULT 1,
+  reference TEXT NOT NULL DEFAULT '', use_memory INTEGER NOT NULL DEFAULT 1, use_drafts INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','ready','failed')),
   error TEXT NOT NULL DEFAULT '', analysis TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS segment (
@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS feedback (
   translator TEXT NOT NULL, reviewer TEXT NOT NULL, source TEXT NOT NULL, machine_target TEXT NOT NULL,
   final_target TEXT NOT NULL, score INTEGER, action TEXT NOT NULL, reason TEXT NOT NULL,
   segment_id INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS answer (  -- every usable model answer; rows are only ever added
+  id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, request TEXT NOT NULL,
+  task TEXT NOT NULL, model TEXT NOT NULL, source TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS answer_by_request ON answer (request, id);
 CREATE TABLE IF NOT EXISTS suggestion (  -- text is what is applied: the Chinese name, or the style rule
   id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, lang TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('term','style')), english TEXT NOT NULL, wrong TEXT NOT NULL,
@@ -60,6 +64,7 @@ _ADDED = (  # after the first version
     ("project", "style", "TEXT NOT NULL DEFAULT ''"), ("project", "reference", "TEXT NOT NULL DEFAULT ''"),
     ("term", "japanese", "TEXT NOT NULL DEFAULT ''"), ("project", "use_memory", "INTEGER NOT NULL DEFAULT 1"),
     ("segment", "draft", "TEXT NOT NULL DEFAULT ''"), ("feedback", "segment_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("project", "use_drafts", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 
@@ -114,12 +119,13 @@ class Store:
     def create_project(
         self, name: str, filename: str, content: bytes, lang: str, translator: str, reviewer: str, style: str,
         analysis: list[dict], termbase_ids: list[int], segments: list[tuple[int, str]], use_memory: bool = True,
+        use_drafts: bool = True,
     ) -> int:
         with self.tx() as c:
             project_id = c.execute(
-                "INSERT INTO project (name, filename, content, lang, translator, reviewer, style, analysis, use_memory) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (name, filename, content, lang, translator, reviewer, style, json.dumps(analysis), use_memory),
+                "INSERT INTO project (name, filename, content, lang, translator, reviewer, style, analysis, use_memory, use_drafts) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (name, filename, content, lang, translator, reviewer, style, json.dumps(analysis), use_memory, use_drafts),
             ).lastrowid
             c.executemany(
                 "INSERT INTO project_termbase VALUES (?,?)", [(project_id, t) for t in termbase_ids]
@@ -173,6 +179,15 @@ class Store:
             "AND stage='done' AND decision='pending'",
             target, Origin.REPEAT.value, dump_issues(issues), project_id, segment["source"], segment["id"],
         )
+
+    # Saved answers
+
+    def saved_answer(self, request: str) -> str | None:
+        found = self.one("SELECT text FROM answer WHERE request=? ORDER BY id DESC LIMIT 1", request)
+        return found["text"] if found else None
+
+    def save_answer(self, request: str, task: str, model: str, source: str, text: str) -> None:
+        self.run("INSERT INTO answer (request, task, model, source, text) VALUES (?,?,?,?,?)", request, task, model, source, text)
 
     # Learning from edits
 

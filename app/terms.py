@@ -38,7 +38,8 @@ class Term:
 
     @property
     def allowed(self) -> tuple[str, ...]:
-        return (self.target, *self.accepted)
+        """Empty when the lists know the name but have no Chinese for it."""
+        return (self.target, *self.accepted) if self.target else ()
 
 
 @dataclass(frozen=True)
@@ -145,7 +146,7 @@ def parse_termbase(filename: str, data: bytes) -> ParsedTermbase:
     if len(out.warnings) > MAX_WARNINGS:
         out.warnings[MAX_WARNINGS:] = [f"{len(out.warnings) - MAX_WARNINGS} more rows have the same kinds of problem."]
     if without_chinese:
-        out.warnings.append(f"{without_chinese} names have no Chinese. They are stored but not used in translations.")
+        out.warnings.append(f"{without_chinese} names have no Chinese. They stay in English in translations.")
     if not out.terms:
         raise TermFileError("No usable rows found.")
     return out
@@ -170,8 +171,6 @@ class TermIndex:
         self._names: dict[tuple[str, ...], list[tuple[str, Term]]] = defaultdict(list)
         self._lengths: dict[str, list[int]] = {}
         for term in terms:
-            if not term.target:
-                continue  # Stored for reference only: there is no Chinese name to use.
             for name in (term.source, *term.aliases):
                 if tokens := _tokens(name):
                     self._names[tokens].append((name, term))
@@ -189,6 +188,7 @@ class TermIndex:
                 found.append(term)
         if not found:
             return ()
+        found = [t for t in found if t.target] or found  # A Chinese name in any list beats having none.
         top = min(LEVELS.index(t.level) for t in found)
         return tuple(dict.fromkeys(t for t in found if LEVELS.index(t.level) == top))
 
@@ -205,7 +205,7 @@ class TermIndex:
         return None
 
     def find(self, text: str) -> list[Hit]:
-        """Longest match wins, so "Harbour Point Tower" is not read as "Harbour Point"."""
+        """Longest match wins, so "Harbour Point Tower" is not read as "Harbour Point", even if it has no Chinese."""
         matches = list(_TOKEN.finditer(text))
         tokens, spans = [m[0].lower() for m in matches], [m.span() for m in matches]
         hits: dict[str, Hit] = {}

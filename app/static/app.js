@@ -4,7 +4,7 @@ const STATUS = { queued: ["Queued", ""], running: ["Translating", "warn"], ready
 const STAGE = { new: "Waiting", translated: "Reviewing", to_fix: "Fixing", fixed: "Checking fix" };
 const DECISION = { confirmed: ["Confirmed", "good"], rejected: ["Rejected", "bad"] };
 const SEVERITY = { critical: "bad", major: "bad", minor: "warn", info: "warn" };
-const ORIGIN = { tm: "Translation memory", repeat: "Repeated sentence", llm: "Model draft", llm_fixed: "Model draft, corrected once", human: "Edited by a person" };
+const ORIGIN = { tm: "Translation memory", repeat: "Repeated sentence", llm: "Model draft", saved: "Saved model draft, reused because nothing it depends on has changed", llm_fixed: "Model draft, corrected once", human: "Edited by a person" };
 
 let status = { models: [], error: "" };
 let timer;
@@ -78,7 +78,7 @@ async function projectsView() {
   const form = el("form", { onsubmit: guard(async (e) => {
     localStorage.setItem("style", style.value);
     const body = new FormData(e.target);
-    for (const box of ["use_learned", "use_memory"]) body.set(box, e.target.elements[box].checked);
+    for (const box of ["use_learned", "use_memory", "use_drafts"]) body.set(box, e.target.elements[box].checked);
     const { id } = await api("projects", { method: "POST", body });
     location.hash = `#/projects/${id}`;
   }) },
@@ -98,6 +98,9 @@ async function projectsView() {
       el("label", {}, el("input", { type: "checkbox", name: "use_memory", checked: true }), " Translation memory"),
       el("label", {}, el("input", { type: "checkbox", name: "use_learned", checked: true }), " Approved suggestions"),
       el("p", { class: "small muted", style: "margin:4px 0 0" }, "To test whether approved suggestions help, translate a new article twice, with and without them. Leave translation memory off both times.")),
+    el("fieldset", {}, el("legend", {}, "Saved drafts"),
+      el("label", {}, el("input", { type: "checkbox", name: "use_drafts", checked: true }), " Reuse saved drafts"),
+      el("p", { class: "small muted", style: "margin:4px 0 0" }, "The model is asked again only where the English, the names, the style, the memory matches or the model changed.")),
     el("div", {}, el("button", { class: "primary", disabled: !status.models.length }, "Translate")));
   view.replaceChildren(...[
     modelNotice(), el("section", { class: "panel" }, el("h2", {}, "New translation"), form),
@@ -114,7 +117,7 @@ async function projectsView() {
         el("td", { class: "num" }, `${p.processed} / ${p.segments}`), el("td", { class: "num" }, `${p.confirmed} / ${p.segments}`),
         el("td", { class: "num" }, p.average_score ?? "Not scored"),
         el("td", {}, el("button", { class: "quiet small", onclick: guard(async () => {
-          if (!confirm(`Delete "${p.name}"? Confirmed sentences stay in the translation memory.`)) return;
+          if (!confirm(`Delete "${p.name}"? Confirmed sentences stay in the translation memory, and model drafts stay saved for reuse.`)) return;
           await api(`projects/${p.id}`, { method: "DELETE" });
           await load();
         }) }, "Delete")))))
@@ -238,7 +241,7 @@ async function editorView(id) {
       el("div", { class: "row spread" }, el("h2", {}, `Sentence ${s.ord + 1}`), el("span", { class: "row" }, stateTags(s))),
       el("p", { lang: "en" }, s.source), target,
       el("p", { class: "muted small", style: "margin-top:6px" }, busy ? "The model is working on this sentence." :
-        `${ORIGIN[s.origin] ?? ""}${s.origin === "llm" && s.match_percent ? `, guided by a ${s.match_percent}% memory match` : ""}`),
+        `${ORIGIN[s.origin] ?? ""}${["llm", "saved"].includes(s.origin) && s.match_percent ? `, guided by a ${s.match_percent}% memory match` : ""}`),
       el("label", {}, "Reason or instruction", reason),
       el("div", { class: "row", style: "margin-top:12px" },
         el("button", { class: "primary", disabled: busy, onclick: decide("confirm"), title: "Ctrl+Enter" }, "Confirm"),

@@ -45,6 +45,14 @@ def check(source: str, target: str, lang: TargetLang, hits: list[Hit]) -> list[I
 
     words = re.findall(r"[A-Za-z]+", plain)
     for hit in hits:
+        if not hit.allowed:
+            japanese = f" ({hit.term.japanese})" if hit.term.japanese else ""
+            unknown = f"The lists have no Chinese name for {hit.text}{japanese}"
+            if hit.text in target:
+                add("terminology", Severity.INFO, f"{unknown}, so it stays in English.")
+            elif len(re.findall(r"\b[A-Z]", hit.text)) > 1:  # One capital may be an ordinary word, such as Sunday.
+                add("terminology", Severity.INFO, f"{unknown}, but it is not in English here. Check it.", True)
+            continue
         words = [w for w in words if not (hit.term.dnt and w in hit.text)]
         if hit.ambiguous:
             names = " / ".join(c.target for c in hit.candidates)
@@ -56,7 +64,7 @@ def check(source: str, target: str, lang: TargetLang, hits: list[Hit]) -> list[I
     cjk = len(_CJK.findall(target))
     if len(words) >= 3 and not cjk:
         add("untranslated", Severity.MAJOR, "The translation contains no Chinese.")
-    elif len(words) >= 8 and cjk < len(words) * 0.6:
+    elif len(words) >= 8 and cjk < 0.6 * sum(1 for w in words if w.islower() or w not in target):  # not names left in English
         add("omission", Severity.MAJOR, "The translation is much shorter than the source.")
 
     # Compared in lower case: "Jockey" is left over when the source says "jockey", but a name stays allowed.

@@ -55,11 +55,11 @@ class Pipeline:
             else:
                 before = [(p["source"], p["target"]) for p in segments[max(0, i - CONTEXT_SEGMENTS):i]]
                 after = segments[i + 1]["source"] if i + 1 < len(segments) else ""
-                target = self._client.translate(
+                target, saved = self._client.translate(
                     project["translator"], s["source"], lang, hits, matches, before, after,
-                    s["instruction"], project["style"],
+                    s["instruction"], project["style"], fresh=bool(s["instruction"]) or not project["use_drafts"],
                 )
-                target, origin = quote_horses(target, hits), Origin.LLM
+                target, origin = quote_horses(target, hits), Origin.SAVED if saved else Origin.LLM
             s["target"] = drafts[key] = target
             # A person already approved memory matches, so only the code checks run on them.
             stage = Stage.DONE if origin == Origin.TM else Stage.TRANSLATED
@@ -74,7 +74,8 @@ class Pipeline:
         if not project["reviewer"] or not any(c.isalpha() for c in source):
             return issues, None
         try:
-            issues += self._client.review(project["reviewer"], source, target, lang, hits, project["style"])
+            issues += self._client.review(
+                project["reviewer"], source, target, lang, hits, project["style"], fresh=not project["use_drafts"])
         except ReviewUnreadable:
             issues.append(Issue(
                 category="review", severity=Severity.INFO, needs_human=True,
@@ -107,7 +108,7 @@ class Pipeline:
             hits = terms.find(s["source"])
             candidate = self._client.fix(
                 project["translator"], s["source"], s["target"], lang, hits,
-                fixable(load_issues(s["issues"])), project["style"],
+                fixable(load_issues(s["issues"])), project["style"], fresh=not project["use_drafts"],
             )
             self._store.set_stage(s["id"], Stage.FIXED, candidate=quote_horses(candidate, hits))
 

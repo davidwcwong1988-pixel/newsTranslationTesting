@@ -32,7 +32,7 @@ docker compose exec ollama ollama pull inkling-2-mini
 |---|---|
 | Side-by-side editor | Sentence list, detail panel, Ctrl+Enter confirms and moves on |
 | Translation memory | Confirmed sentences are reused. Similar ones (75% or more) guide the model |
-| Termbase | Several CSV or Excel lists in English, Chinese and Japanese, aliases, accepted names, "do not translate" |
+| Termbase | Several CSV or Excel lists in English, Chinese and Japanese, aliases, accepted names, "do not translate". A name with no Chinese stays in English |
 | Style guide | House style rules per project, sent to both models |
 | QA checker | Numbers, terms, placeholders, links, omissions, wrong script, mixed names |
 | Analysis report | Word count by match level |
@@ -53,6 +53,20 @@ docker compose exec ollama ollama pull inkling-2-mini
 The score starts at 100 and loses 25 for a critical error, 10 for a major one and 2 for a minor one. It is an estimate, not a measure of accuracy. Change the weights in `app/domain.py`.
 
 Each step finishes for the whole document before the next one starts, so that a PC with room for one model does not reload models for every sentence.
+
+## Saved drafts
+
+Every model answer is saved in the database with a fingerprint of the request that produced it. When the same sentence comes up with the same neighbours, names, style, memory matches, model and settings, the app reuses the saved draft, fix and review instead of asking the model. So:
+
+- Translating an unchanged article again takes seconds.
+- After you add a name or approve a suggestion, only the sentences it touches are translated again. A new style rule touches every sentence.
+- "Translate again" always asks the model. So does a project with "Reuse saved drafts" unticked, which is what you want after changing the model behind the same name.
+
+Nothing is overwritten, so every draft stays in the `answer` table. Deleting a project does not delete them.
+
+## Names without Chinese
+
+A horse, jockey, trainer or race keeps its English name unless a list, a similar approved sentence or the style rules give its Chinese name. If a list knows the name but has no Chinese, the sentence carries a note with the Japanese name. If the model gave such a name in Chinese anyway, the sentence is marked "Needs a person".
 
 ## Learning from your edits
 
