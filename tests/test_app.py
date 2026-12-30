@@ -253,7 +253,7 @@ def learn(api, models, project_id, *proposals):
 
 
 WORDING = {"kind": "term", "english": "", "wrong": "", "chinese": "", "rule": ""}
-PERCENT = {"kind": "style", "english": "per cent", "wrong": "百分之", "chinese": "%", "rule": "Write per cent as %."}
+PERCENT = {"kind": "style", "english": "5 per cent, 8 per cent", "wrong": "百分之", "chinese": "%", "rule": "Write per cent as %."}
 
 
 def edited(api, models, *pairs):

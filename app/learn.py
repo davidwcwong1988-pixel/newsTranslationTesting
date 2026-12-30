@@ -72,7 +72,9 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
         if p.kind == "term":
             versions.setdefault(p.english.strip().lower(), set()).add(_plain(p.chinese))
     for p in proposals:
-        english, wrong, chinese = p.english.strip(), _plain(p.wrong), _plain(p.chinese)
+        # A style rule says in words when it applies, and the edits show where it did.
+        english = p.english.strip() if p.kind == "term" else ""
+        wrong, chinese = _plain(p.wrong), _plain(p.chinese)
         if wrong == chinese or (p.kind == "term" and not (english and chinese)):
             continue
 
