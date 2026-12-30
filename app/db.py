@@ -217,11 +217,14 @@ class Store:
             return False
         self.run("UPDATE suggestion SET status=?, text=? WHERE id=?", status.value, text or row["text"], suggestion_id)
         if row["kind"] == "term":
+            if status == SuggestionStatus.APPROVED:  # One English name has one approved translation.
+                self.run("UPDATE suggestion SET status='dismissed' WHERE lang=? AND kind='term' AND id<>? "
+                         "AND lower(english)=lower(?)", row["lang"], suggestion_id, row["english"])
             approved = self.rows(
                 "SELECT english, text, type FROM suggestion WHERE lang=? AND kind='term' AND status='approved' ORDER BY id",
                 row["lang"])
-            latest = {r["english"].lower(): Term(r["english"], r["text"], kind="" if r["type"] == "Other" else r["type"]) for r in approved}
-            self.add_termbase(LEARNED_LISTS[row["lang"]], "project", list(latest.values()))
+            self.add_termbase(LEARNED_LISTS[row["lang"]], "project", [
+                Term(r["english"], r["text"], kind="" if r["type"] == "Other" else r["type"]) for r in approved])
         return True
 
     # Terms and memory

@@ -67,6 +67,10 @@ def _mentions(text: str, english: str) -> bool:
 def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -> list[Suggestion]:
     edits = corrections(sentences)
     kept: dict[tuple[str, str, str, str], Suggestion] = {}
+    versions: dict[str, set[str]] = {}
+    for p in proposals:
+        if p.kind == "term":
+            versions.setdefault(p.english.strip().lower(), set()).add(_plain(p.chinese))
     for p in proposals:
         english, wrong, chinese = p.english.strip(), _plain(p.wrong), _plain(p.chinese)
         if wrong == chinese or (p.kind == "term" and not (english and chinese)):
@@ -81,16 +85,25 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             added = not chinese or final.count(chinese) > draft.count(chinese)
             return applies(e) and removed and added
 
+        # A shorter version of a name is not used where a longer version of the same name stands.
+        longer = [v for v in versions.get(english.lower(), ()) if chinese in v and v != chinese]
+
+        def uses(s: Edit) -> bool:
+            final = _plain(s.final)
+            for name in longer:
+                final = final.replace(name, " ")
+            return chinese in final
+
         # "jockey" is a word and "Ann Lee" is a name, whatever type the model gives them.
         is_name = p.kind == "term" and p.type.lower() in NAME_KINDS and english[0].isupper()
         if p.kind == "term" and not re.search(r"[\u3400-\u9fff]", chinese):
             continue
         # A person who confirms a sentence has accepted its names, so an unedited one counts too.
-        evidence = [s for s in sentences if applies(s) and chinese in _plain(s.final)] if is_name else [e for e in edits if shows(e)]
+        evidence = [s for s in sentences if applies(s) and uses(s)] if is_name else [e for e in edits if shows(e)]
         if len(evidence) < (1 if is_name else MIN_EDITS):
             continue
         if p.kind == "term":
-            against = [s for s in sentences if applies(s) and chinese not in _plain(s.final)]
+            against = [s for s in sentences if applies(s) and not uses(s)]
             if against and not is_name:
                 continue  # The English has more than one good translation, so it must not be enforced.
             current = [h for h in terms.find(english) if h.text.lower() == english.lower()]

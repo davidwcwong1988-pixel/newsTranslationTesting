@@ -337,11 +337,12 @@ async function suggestionsView() {
       const rows = all.filter((s) => s.status === key);
       if (!rows.length && key !== "pending") return "";
       return el("section", { class: "panel" }, el("h2", {}, `${name} (${rows.length})`),
-        rows.length ? rows.map(card) : el("p", { class: "muted" }, "Nothing waiting. Confirm your edits in a project, then press Learn from my edits."));
+        rows.length ? rows.map((s) => card(s, all)) : el("p", { class: "muted" }, "Nothing waiting. Confirm your edits in a project, then press Learn from my edits."));
     }));
   };
-  function card(s) {
+  function card(s, all) {
     const term = s.kind === "term", open = s.status === "pending";
+    const rivals = term && open ? all.filter((o) => o.id !== s.id && o.kind === "term" && o.status !== "dismissed" && o.english.toLowerCase() === s.english.toLowerCase()) : [];
     const text = el(term ? "input" : "textarea", { rows: 2, lang: term ? lang.value : "en", "aria-label": term ? "Chinese" : "Rule", disabled: !open });
     text.value = s.text;
     const set = (status) => guard(async () => { await api(`suggestions/${s.id}`, { json: { status, text: text.value } }); await load(); });
@@ -349,6 +350,7 @@ async function suggestionsView() {
       el("div", { class: "row" }, tag([term ? (s.type === "Other" ? "Fixed term" : s.type) : "Style rule", ""]), el("strong", {}, term ? s.english : [s.wrong || "(nothing)", " → ", s.chinese || "(removed)"])),
       text,
       s.replaces && el("p", { class: "small" }, tag(["Changes a list", "warn"]), ` Your term lists now say ${s.replaces}.`),
+      rivals.length > 0 && el("p", { class: "small" }, tag(["Choose one", "warn"]), ` Your confirmed sentences also use ${rivals.map((o) => o.text).join(" and ")}. Approving this one dismisses the other.`),
       s.against > 0 && el("p", { class: "small" }, tag(["Check", "warn"]), ` ${s.against} confirmed ${s.against === 1 ? "sentence does" : "sentences do"} not follow this.`),
       el("details", { class: "small" }, el("summary", {}, `${s.evidence.length} confirmed ${s.evidence.length === 1 ? "sentence" : "sentences"}`), s.evidence.map((e) =>
         el("div", { class: "example" }, el("div", { lang: "en" }, e.source), e.draft !== e.final && el("div", { lang: lang.value, class: "muted" }, `Machine: ${e.draft}`), el("div", { lang: lang.value }, `${e.draft === e.final ? "Confirmed" : "You"}: ${e.final}`)))),

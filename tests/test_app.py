@@ -331,6 +331,18 @@ def test_confirmed_names_count_without_an_edit_but_common_words_do_not(api, mode
     assert [(s["english"], s["text"], s["type"]) for s in found] == [("Copper Lantern", "銅燈籠", "Horse")]
 
 
+def test_two_versions_of_a_name_leave_one_approved(api, models):
+    p = edited(api, models, ("Copper Lantern won.", "銅燈勝出。", "「銅燈籠」勝出。"), ("He beat Copper Lantern.", "牠擊敗銅燈。", "牠擊敗銅燈。"))
+    _, found = learn(api, models, p, *({"english": "Copper Lantern", "chinese": c, "type": "Horse"} for c in ("銅燈籠", "銅燈")))
+    ids = {s["text"]: s["id"] for s in found}
+    assert {s["text"]: (len(s["evidence"]), s["against"]) for s in found} == {"銅燈籠": (1, 1), "銅燈": (1, 1)}
+    for text in ("銅燈", "銅燈籠"):
+        api.post(f"/api/suggestions/{ids[text]}", json={"status": "approved"})
+    assert {s["text"]: s["status"] for s in api.get("/api/suggestions").json()} == {"銅燈籠": "approved", "銅燈": "dismissed"}
+    [learned] = api.get("/api/termbases").json()
+    assert [t["target"] for t in api.get(f"/api/termbases/{learned['id']}/terms").json()["terms"]] == ["銅燈籠"]
+
+
 def test_learning_survives_a_bad_answer_and_reports_an_outage(api, models):
     p = edited(api, models, ("Rates rose.", "息率升。", "利率上升。"))
     models.proposals = "no idea"
