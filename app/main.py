@@ -17,11 +17,12 @@ from .accuracy import compare
 from .db import Store, load_issues
 from .documents import DocumentError, export_xliff, join_sentences, read_units, split_sentences, write_units
 from .domain import Decision, Origin, Stage, TargetLang, needs_human
+from .learn import LEARNED_LISTS, SuggestionStatus, corrections, verify
 from .llm import Client, LLMError
 from .pipeline import Pipeline, Worker
 from .qa import check, mixed_terms
 from .terms import LEVELS, TermFileError, parse_termbase
-from .tm import analyse, export_tmx, parse_tmx
+from .tm import Memory, analyse, export_tmx, parse_tmx
 
 MAX_UPLOAD = 20 * 1024 * 1024
 PAGE = 200
@@ -35,6 +36,11 @@ class DecisionIn(BaseModel):
 
 class RetranslateIn(BaseModel):
     instruction: str = ""
+
+
+class SuggestionIn(BaseModel):
+    status: SuggestionStatus
+    text: str = ""
 
 
 def _read(upload: UploadFile) -> bytes:
@@ -107,6 +113,7 @@ def create_app(config: config_module.Config | None = None, client: Client | None
         translator: Annotated[str, Form()] = "", reviewer: Annotated[str, Form()] = "",
         style: Annotated[str, Form()] = "",
         termbases: Annotated[list[int], Form()] = [],
+        use_learned: Annotated[bool, Form()] = True, use_memory: Annotated[bool, Form()] = True,
         file: Annotated[UploadFile | None, File()] = None,
     ):
         if file and file.filename:
@@ -122,12 +129,17 @@ def create_app(config: config_module.Config | None = None, client: Client | None
         segments = [(i, sentence) for i, unit in enumerate(units) for sentence in split_sentences(unit)]
         if not segments:
             raise HTTPException(422, "The document has no text.")
-        known = {t["id"] for t in store.rows("SELECT id FROM termbase")}
+        known = {t["id"] for t in store.rows("SELECT id, name FROM termbase") if t["name"] not in LEARNED_LISTS.values()}
+        chosen, rules = known & set(termbases), [style.strip()]
+        if use_learned:
+            chosen |= {store.learned_list(lang.value)} - {None}
+            rules += store.approved_rules(lang.value)
+        memory = store.memory(lang.value) if use_memory else Memory({})
         project_id = store.create_project(
             name.strip() or filename, filename, content, lang.value,
-            translator or config.translator_model, reviewer, style.strip(),
-            analyse([s for _, s in segments], store.memory(lang.value)),
-            sorted(known & set(termbases)), segments,
+            translator or config.translator_model, reviewer, "\n".join(filter(None, rules)),
+            analyse([s for _, s in segments], memory),
+            sorted(chosen), segments, use_memory,
         )
         worker.wake()
         return {"id": project_id}
@@ -204,16 +216,31 @@ def create_app(config: config_module.Config | None = None, client: Client | None
         if not store.decide(segment, project, target, decision, origin, issues, points, action, body.reason.strip()):
             raise HTTPException(409, "The model is still working on this segment.")
         if decision == Decision.CONFIRMED:
-            propagate(project, segment, target, issues)
+            store.fill(project["id"], segment, target, [i for i in issues if i.by == "check"])
         return {"ok": True}
 
-    def propagate(project: dict, segment: dict, target: str, issues) -> None:
-        """Fill identical, undecided sentences with the confirmed translation, as Trados does."""
-        for s in store.segments(project["id"], Stage.DONE):
-            same = s["source"] == segment["source"] and s["id"] != segment["id"]
-            if same and s["decision"] == Decision.PENDING:
-                store.set_stage(s["id"], Stage.DONE, target=target, origin=Origin.REPEAT.value,
-                                issues=[i for i in issues if i.by == "check"], score=None)
+    @app.post("/api/projects/{project_id}/suggestions")
+    def suggest(project_id: int):
+        """Read this project's edits, then count support across every confirmed sentence in the language."""
+        project = get_project(project_id)
+        sentences = store.confirmed(project["lang"])
+        edits = corrections([s for s in sentences if s.project_id == project_id])
+        try:
+            proposals = client.propose(project["reviewer"] or project["translator"], edits, TargetLang(project["lang"]))
+        except LLMError as e:
+            raise HTTPException(502, str(e)) from e
+        found = verify(proposals, sentences, store.term_index(project_id))
+        return {"edits": len(edits), "new": store.add_suggestions(project["lang"], found)}
+
+    @app.get("/api/suggestions")
+    def suggestions(lang: TargetLang = TargetLang.TRADITIONAL_HK):
+        return store.suggestions(lang.value)
+
+    @app.post("/api/suggestions/{suggestion_id}")
+    def decide_suggestion(suggestion_id: int, body: SuggestionIn):
+        if not store.decide_suggestion(suggestion_id, body.status, " ".join(body.text.split())):
+            raise HTTPException(404, "Suggestion not found.")
+        return {"ok": True}
 
     @app.post("/api/segments/{segment_id}/retranslate")
     def retranslate(segment_id: int, body: RetranslateIn):
@@ -247,8 +274,9 @@ def create_app(config: config_module.Config | None = None, client: Client | None
 
     @app.get("/api/termbases")
     def termbases():
-        return store.rows("""SELECT b.*, COUNT(t.id) AS terms FROM termbase b
+        rows = store.rows("""SELECT b.*, COUNT(t.id) AS terms FROM termbase b
             LEFT JOIN term t ON t.termbase_id=b.id GROUP BY b.id ORDER BY b.name""")
+        return [{**r, "learned": r["name"] in LEARNED_LISTS.values()} for r in rows]
 
     @app.get("/api/termbases/{termbase_id}/terms")
     def terms(termbase_id: int, q: str = ""):
@@ -265,6 +293,8 @@ def create_app(config: config_module.Config | None = None, client: Client | None
     ):
         if not name.strip():
             raise HTTPException(422, "Give the list a name.")
+        if name.strip() in LEARNED_LISTS.values():
+            raise HTTPException(422, "The app keeps that list itself. Choose another name.")
         try:
             parsed = parse_termbase(file.filename or "", _read(file))
         except TermFileError as e:
@@ -274,6 +304,8 @@ def create_app(config: config_module.Config | None = None, client: Client | None
 
     @app.delete("/api/termbases/{termbase_id}")
     def delete_termbase(termbase_id: int):
+        if termbase_id in {store.learned_list(lang.value) for lang in TargetLang}:
+            raise HTTPException(409, "Remove these names on the Suggestions page.")
         if not store.delete_termbase(termbase_id):
             raise HTTPException(404, "Term list not found.")
         return {"ok": True}
@@ -308,7 +340,7 @@ def create_app(config: config_module.Config | None = None, client: Client | None
         rows = store.rows("SELECT * FROM feedback ORDER BY id")
         out = io.StringIO()
         columns = ["id", "created_at", "project", "translator", "reviewer", "source", "machine_target",
-                   "final_target", "score", "action", "reason"]
+                   "final_target", "score", "action", "reason", "segment_id"]
         writer = csv.DictWriter(out, columns)
         writer.writeheader()
         writer.writerows(rows)

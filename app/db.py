@@ -6,7 +6,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from .domain import Decision, Issue, Stage
+from .domain import Decision, Issue, Origin, Stage
+from .learn import LEARNED_LISTS, Edit, Suggestion, SuggestionStatus
 from .terms import Term, TermIndex
 from .tm import Memory, normalise
 
@@ -15,13 +16,13 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS project (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, filename TEXT NOT NULL, content BLOB NOT NULL,
   lang TEXT NOT NULL, translator TEXT NOT NULL, reviewer TEXT NOT NULL, style TEXT NOT NULL DEFAULT '',
-  reference TEXT NOT NULL DEFAULT '',
+  reference TEXT NOT NULL DEFAULT '', use_memory INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','ready','failed')),
   error TEXT NOT NULL DEFAULT '', analysis TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS segment (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL REFERENCES project ON DELETE CASCADE,
   ord INTEGER NOT NULL, unit INTEGER NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL DEFAULT '',
-  candidate TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', match_percent INTEGER NOT NULL DEFAULT 0,
+  draft TEXT NOT NULL DEFAULT '', candidate TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', match_percent INTEGER NOT NULL DEFAULT 0,
   stage TEXT NOT NULL DEFAULT 'new' CHECK (stage IN ('new','translated','to_fix','fixed','done')),
   decision TEXT NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending','confirmed','rejected')),
   issues TEXT NOT NULL DEFAULT '[]', score INTEGER, instruction TEXT NOT NULL DEFAULT '',
@@ -43,8 +44,23 @@ CREATE TABLE IF NOT EXISTS tm_unit (
 CREATE TABLE IF NOT EXISTS feedback (
   id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, project TEXT NOT NULL,
   translator TEXT NOT NULL, reviewer TEXT NOT NULL, source TEXT NOT NULL, machine_target TEXT NOT NULL,
-  final_target TEXT NOT NULL, score INTEGER, action TEXT NOT NULL, reason TEXT NOT NULL);
+  final_target TEXT NOT NULL, score INTEGER, action TEXT NOT NULL, reason TEXT NOT NULL,
+  segment_id INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS suggestion (  -- text is what is applied: the Chinese name, or the style rule
+  id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, lang TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('term','style')), english TEXT NOT NULL, wrong TEXT NOT NULL,
+  chinese TEXT NOT NULL, type TEXT NOT NULL, text TEXT NOT NULL, evidence TEXT NOT NULL,
+  against INTEGER NOT NULL, replaces TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','dismissed')),
+  UNIQUE (lang, kind, english, wrong, chinese));
 """
+
+
+_ADDED = (  # after the first version
+    ("project", "style", "TEXT NOT NULL DEFAULT ''"), ("project", "reference", "TEXT NOT NULL DEFAULT ''"),
+    ("term", "japanese", "TEXT NOT NULL DEFAULT ''"), ("project", "use_memory", "INTEGER NOT NULL DEFAULT 1"),
+    ("segment", "draft", "TEXT NOT NULL DEFAULT ''"), ("feedback", "segment_id", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 class SegmentGone(RuntimeError):
@@ -59,9 +75,16 @@ class Store:
         with self.tx() as c:
             c.execute("PRAGMA journal_mode=WAL")
             c.executescript(SCHEMA)
-            for table, column in (("project", "style"), ("project", "reference"), ("term", "japanese")):  # added after the first version
-                if column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
-                    c.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            for table, column, kind in _ADDED:
+                if column in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
+                    continue
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                if column == "draft":  # The feedback log has the machine's text where a person replaced it.
+                    c.execute("UPDATE segment SET draft=target WHERE origin<>'human'")
+                    c.execute("""UPDATE segment SET draft=COALESCE((
+                        SELECT f.machine_target FROM feedback f JOIN project p ON p.name=f.project
+                        WHERE p.id=segment.project_id AND f.source=segment.source ORDER BY f.id LIMIT 1), '')
+                        WHERE origin='human'""")
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -90,13 +113,13 @@ class Store:
 
     def create_project(
         self, name: str, filename: str, content: bytes, lang: str, translator: str, reviewer: str, style: str,
-        analysis: list[dict], termbase_ids: list[int], segments: list[tuple[int, str]],
+        analysis: list[dict], termbase_ids: list[int], segments: list[tuple[int, str]], use_memory: bool = True,
     ) -> int:
         with self.tx() as c:
             project_id = c.execute(
-                "INSERT INTO project (name, filename, content, lang, translator, reviewer, style, analysis) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (name, filename, content, lang, translator, reviewer, style, json.dumps(analysis)),
+                "INSERT INTO project (name, filename, content, lang, translator, reviewer, style, analysis, use_memory) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (name, filename, content, lang, translator, reviewer, style, json.dumps(analysis), use_memory),
             ).lastrowid
             c.executemany(
                 "INSERT INTO project_termbase VALUES (?,?)", [(project_id, t) for t in termbase_ids]
@@ -115,6 +138,8 @@ class Store:
         """Worker writes. Columns come from code, never from a request."""
         if "issues" in values:
             values["issues"] = dump_issues(values["issues"])
+        if "target" in values:
+            values["draft"] = values["target"]  # kept when a person edits the target
         names = "".join(f", {k}=?" for k in values)
         if not self.run(f"UPDATE segment SET stage=?{names} WHERE id=?", stage.value, *values.values(), segment_id):
             raise SegmentGone
@@ -133,12 +158,70 @@ class Store:
                 return False
             c.execute(
                 "INSERT INTO feedback (project, translator, reviewer, source, machine_target, final_target, "
-                "score, action, reason) VALUES (?,?,?,?,?,?,?,?,?)",
+                "score, action, reason, segment_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (project["name"], project["translator"], project["reviewer"], segment["source"],
-                 segment["target"], target, segment["score"], action, reason),
+                 segment["draft"] or segment["target"], target, segment["score"], action, reason, segment["id"]),
             )
             if decision == Decision.CONFIRMED:
                 self._remember(c, {segment["source"]: target}, project["lang"])
+        return True
+
+    def fill(self, project_id: int, segment: dict, target: str, issues: list[Issue]) -> None:
+        """Copy a confirmed translation to identical sentences that nobody has decided on."""
+        self.run(
+            "UPDATE segment SET target=?, origin=?, issues=?, score=NULL WHERE project_id=? AND source=? AND id<>? "
+            "AND stage='done' AND decision='pending'",
+            target, Origin.REPEAT.value, dump_issues(issues), project_id, segment["source"], segment["id"],
+        )
+
+    # Learning from edits
+
+    def confirmed(self, lang: str) -> list[Edit]:
+        """Every confirmed sentence, with the machine's text beside the person's."""
+        return [Edit(**r) for r in self.rows(
+            "SELECT s.id, s.project_id, s.source, s.draft, s.target AS final, COALESCE((SELECT f.reason FROM feedback f "
+            "WHERE f.segment_id=s.id AND f.reason<>'' ORDER BY f.id DESC LIMIT 1), '') AS reason "
+            "FROM segment s JOIN project p ON p.id=s.project_id "
+            "WHERE p.lang=? AND s.decision='confirmed' AND s.draft<>'' ORDER BY s.id", lang,
+        )]
+
+    def add_suggestions(self, lang: str, found: list[Suggestion]) -> int:
+        """Add new ones and refresh the evidence of pending ones. A decided one is never asked again."""
+        with self.tx() as c:
+            before = c.execute("SELECT COUNT(*) FROM suggestion").fetchone()[0]
+            c.executemany(
+                "INSERT INTO suggestion (lang, kind, english, wrong, chinese, type, text, evidence, against, replaces) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET evidence=excluded.evidence, "
+                "against=excluded.against, replaces=excluded.replaces WHERE status='pending'",
+                [(lang, s.kind, s.english, s.wrong, s.chinese, s.type, s.text,
+                  json.dumps([e.model_dump() for e in s.evidence], ensure_ascii=False), s.against, s.replaces) for s in found],
+            )
+            return c.execute("SELECT COUNT(*) FROM suggestion").fetchone()[0] - before
+
+    def suggestions(self, lang: str) -> list[dict]:
+        rows = self.rows("SELECT * FROM suggestion WHERE lang=? ORDER BY id DESC", lang)
+        return [{**r, "evidence": json.loads(r["evidence"])} for r in rows]
+
+    def approved_rules(self, lang: str) -> list[str]:
+        return [r["text"] for r in self.rows(
+            "SELECT text FROM suggestion WHERE lang=? AND kind='style' AND status='approved' ORDER BY id", lang)]
+
+    def learned_list(self, lang: str) -> int | None:
+        found = self.one("SELECT id FROM termbase WHERE name=?", LEARNED_LISTS[lang])
+        return found["id"] if found else None
+
+    def decide_suggestion(self, suggestion_id: int, status: SuggestionStatus, text: str) -> bool:
+        """Approved names are rebuilt into one term list, so the list always equals what was approved."""
+        row = self.one("SELECT * FROM suggestion WHERE id=?", suggestion_id)
+        if row is None:
+            return False
+        self.run("UPDATE suggestion SET status=?, text=? WHERE id=?", status.value, text or row["text"], suggestion_id)
+        if row["kind"] == "term":
+            approved = self.rows(
+                "SELECT english, text, type FROM suggestion WHERE lang=? AND kind='term' AND status='approved' ORDER BY id",
+                row["lang"])
+            latest = {r["english"].lower(): Term(r["english"], r["text"], kind="" if r["type"] == "Other" else r["type"]) for r in approved}
+            self.add_termbase(LEARNED_LISTS[row["lang"]], "project", list(latest.values()))
         return True
 
     # Terms and memory

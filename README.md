@@ -39,6 +39,7 @@ docker compose exec ollama ollama pull inkling-2-mini
 | Quality score | A second model lists errors, and code works out the score |
 | Accuracy | Similarity (chrF) and name matches against a person's translation, when you upload one |
 | Review workflow | Confirm, edit, reject with a reason, or ask for a new translation |
+| Learning from edits | Your confirmed edits lead to suggested names and style rules. You approve each one |
 | Exchange formats | TMX in and out, XLIFF out, original file type out, feedback CSV |
 
 ## How a document moves
@@ -52,6 +53,15 @@ docker compose exec ollama ollama pull inkling-2-mini
 The score starts at 100 and loses 25 for a critical error, 10 for a major one and 2 for a minor one. It is an estimate, not a measure of accuracy. Change the weights in `app/domain.py`.
 
 Each step finishes for the whole document before the next one starts, so that a PC with room for one model does not reload models for every sentence.
+
+## Learning from your edits
+
+1. Confirm your corrections in a project, then press "Learn from my edits".
+2. The model proposes names and style rules. Code keeps only those that your edits prove: a name needs one edit, anything else needs two. A fixed term is dropped if any confirmed sentence translates it differently.
+3. Approve, reword or dismiss each one on the Suggestions page. Approved names override other lists.
+4. New projects use approved suggestions unless you untick them. Existing projects keep their style rules.
+
+To test the benefit, translate a new article twice, with and without approved suggestions. Leave translation memory off both times, then upload your own version to each project to compare similarity and names.
 
 ## Limits
 

@@ -77,7 +77,9 @@ async function projectsView() {
   style.value = localStorage.getItem("style") ?? "";
   const form = el("form", { onsubmit: guard(async (e) => {
     localStorage.setItem("style", style.value);
-    const { id } = await api("projects", { method: "POST", body: new FormData(e.target) });
+    const body = new FormData(e.target);
+    for (const box of ["use_learned", "use_memory"]) body.set(box, e.target.elements[box].checked);
+    const { id } = await api("projects", { method: "POST", body });
     location.hash = `#/projects/${id}`;
   }) },
     el("div", { class: "cols" },
@@ -90,8 +92,12 @@ async function projectsView() {
       el("label", {}, "Reviewer model", modelSelect("reviewer", pick(status.reviewer), "No reviewer, code checks only"))),
     el("p", { class: "small muted" }, "Use a reviewer from a different model family. A model is lenient with its own work."),
     el("label", {}, "House style (optional)", style),
-    lists.length ? el("fieldset", {}, el("legend", {}, "Term lists"), lists.map((t) =>
+    lists.some((t) => !t.learned) ? el("fieldset", {}, el("legend", {}, "Term lists"), lists.filter((t) => !t.learned).map((t) =>
       el("label", {}, el("input", { type: "checkbox", name: "termbases", value: t.id, checked: true }), ` ${t.name} (${t.terms})`))) : null,
+    el("fieldset", {}, el("legend", {}, "Learned from your edits"),
+      el("label", {}, el("input", { type: "checkbox", name: "use_memory", checked: true }), " Translation memory"),
+      el("label", {}, el("input", { type: "checkbox", name: "use_learned", checked: true }), " Approved suggestions"),
+      el("p", { class: "small muted", style: "margin:4px 0 0" }, "To test whether approved suggestions help, translate a new article twice, with and without them. Leave translation memory off both times.")),
     el("div", {}, el("button", { class: "primary", disabled: !status.models.length }, "Translate")));
   view.replaceChildren(...[
     modelNotice(), el("section", { class: "panel" }, el("h2", {}, "New translation"), form),
@@ -151,6 +157,7 @@ async function editorView(id) {
         el("div", {}, el("h1", {}, project.name), el("p", { class: "muted small" },
           `${LANG[project.lang]}. Translator ${project.translator}. ${project.reviewer ? `Reviewer ${project.reviewer}` : "No reviewer model"}.`)),
         el("div", { class: "row" }, tag(STATUS[project.status]),
+          confirmed ? el("button", { onclick: guard(learn) }, "Learn from my edits") : null,
           el("a", { class: "button", href: `/api/projects/${id}/export/document` }, "Download document"),
           el("a", { class: "button", href: `/api/projects/${id}/export/xliff` }, "Download XLIFF"))),
       ...(project.status === "failed" ? [el("div", { class: "notice bad row spread" }, `${project.error} Finished sentences are saved.`,
@@ -163,6 +170,16 @@ async function editorView(id) {
       el("div", { class: "row", style: "margin:12px 0" }, Object.entries(FILTERS).map(([key, [name, test]]) =>
         el("button", { class: filter === key ? "primary" : "", "aria-pressed": String(filter === key), onclick: () => { filter = key; renderHead(); renderList(); } },
           `${name} (${all.filter(test).length})`)), el("span", { class: "muted small" }, `${confirmed} of ${all.length} confirmed`)));
+  }
+  async function learn(event) {
+    const button = event.target;
+    button.disabled = true; button.textContent = "Reading your edits…";
+    try {
+      const r = await api(`projects/${id}/suggestions`, { method: "POST" });
+      toast(!r.edits ? "You haven't changed any confirmed sentence here." : r.new ? `${r.new} new from ${r.edits} edited sentences.`
+        : `Nothing new from ${r.edits} edited sentences. A wording habit needs two edits before it is suggested.`);
+      if (r.new) { sessionStorage.setItem("suggestions-lang", project.lang); location.hash = "#/suggestions"; }
+    } finally { button.disabled = false; button.textContent = "Learn from my edits"; }
   }
   function accuracyPanel() {
     const a = project.accuracy;
@@ -278,7 +295,7 @@ async function termsView() {
       lists.length ? el("table", {}, el("tr", {}, ["Name", "Applies to", "Terms", ""].map((h) => el("th", {}, h))), lists.map((t) => el("tr", {},
         el("td", {}, t.name), el("td", {}, t.level), el("td", {}, String(t.terms)),
         el("td", { class: "row" }, el("button", { onclick: () => show(t) }, "View"),
-          el("button", { class: "quiet", onclick: guard(async () => {
+          !t.learned && el("button", { class: "quiet", onclick: guard(async () => {
             if (!confirm(`Delete "${t.name}"?`)) return;
             await api(`termbases/${t.id}`, { method: "DELETE" }); await termsView();
           }) }, "Delete"))))) : el("p", { class: "muted" }, "No term lists yet.")),
@@ -308,6 +325,41 @@ async function memoryView() {
   search();
 }
 
+async function suggestionsView() {
+  const lang = langSelect({ "aria-label": "Language", onchange: guard(() => load()) });
+  lang.value = sessionStorage.getItem("suggestions-lang") ?? "zh-HK";
+  const body = el("div");
+  const GROUPS = [["pending", "Waiting for you"], ["approved", "Approved"], ["dismissed", "Dismissed"]];
+  const load = async () => {
+    sessionStorage.setItem("suggestions-lang", lang.value);
+    const all = await api(`suggestions?lang=${lang.value}`);
+    body.replaceChildren(...GROUPS.map(([key, name]) => {
+      const rows = all.filter((s) => s.status === key);
+      if (!rows.length && key !== "pending") return "";
+      return el("section", { class: "panel" }, el("h2", {}, `${name} (${rows.length})`),
+        rows.length ? rows.map(card) : el("p", { class: "muted" }, "Nothing waiting. Confirm your edits in a project, then press Learn from my edits."));
+    }));
+  };
+  function card(s) {
+    const term = s.kind === "term", open = s.status === "pending";
+    const text = el(term ? "input" : "textarea", { rows: 2, lang: term ? lang.value : "en", "aria-label": term ? "Chinese" : "Rule", disabled: !open });
+    text.value = s.text;
+    const set = (status) => guard(async () => { await api(`suggestions/${s.id}`, { json: { status, text: text.value } }); await load(); });
+    return el("article", { class: "suggestion" },
+      el("div", { class: "row" }, tag([term ? (s.type === "Other" ? "Fixed term" : s.type) : "Style rule", ""]), el("strong", {}, term ? s.english : [s.wrong || "(nothing)", " → ", s.chinese || "(removed)"])),
+      text,
+      s.replaces && el("p", { class: "small" }, tag(["Changes a list", "warn"]), ` Your term lists now say ${s.replaces}.`),
+      s.against > 0 && el("p", { class: "small" }, tag(["Check", "warn"]), ` ${s.against} confirmed ${s.against === 1 ? "sentence does" : "sentences do"} not follow this.`),
+      el("details", { class: "small" }, el("summary", {}, `${s.evidence.length} edited ${s.evidence.length === 1 ? "sentence" : "sentences"}`), s.evidence.map((e) =>
+        el("div", { class: "example" }, el("div", { lang: "en" }, e.source), el("div", { lang: lang.value, class: "muted" }, `Machine: ${e.draft}`), el("div", { lang: lang.value }, `You: ${e.final}`)))),
+      el("div", { class: "row" }, ...(open ? [el("button", { class: "primary", onclick: set("approved") }, "Approve"), el("button", { onclick: set("dismissed") }, "Dismiss")]
+        : [el("button", { class: "quiet", onclick: set("pending") }, s.status === "approved" ? "Stop using" : "Reconsider")])));
+  }
+  view.replaceChildren(el("section", { class: "panel" }, el("h1", {}, "Suggestions from your edits"),
+    el("p", { class: "muted small" }, "Nothing here is used until you approve it. Approved suggestions apply to new projects only."), lang), body);
+  await load();
+}
+
 const route = guard(async () => {
   timer = null;
   const [, page, id] = location.hash.split("/");
@@ -315,6 +367,7 @@ const route = guard(async () => {
   if (page === "projects" && id) await editorView(id);
   else if (page === "terms") await termsView();
   else if (page === "memory") await memoryView();
+  else if (page === "suggestions") await suggestionsView();
   else await projectsView();
 });
 addEventListener("hashchange", route);

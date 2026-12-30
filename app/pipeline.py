@@ -13,7 +13,7 @@ from .domain import Issue, Origin, Severity, Stage, TargetLang, fixable, score
 from .llm import Client, LLMError, ReviewUnreadable
 from .qa import check
 from .terms import quote_horses
-from .tm import normalise
+from .tm import Memory, normalise
 
 log = logging.getLogger(__name__)
 CONTEXT_SEGMENTS = 5  # enough for a list item to see its heading
@@ -34,7 +34,7 @@ class Pipeline:
 
     def _translate(self, project: dict, lang: TargetLang, terms) -> None:
         segments = self._store.segments(project["id"])
-        memory = self._store.memory(project["lang"])
+        memory = self._store.memory(project["lang"]) if project["use_memory"] else Memory({})
         drafts = {
             normalise(s["source"]): s["target"] for s in segments
             if s["stage"] != Stage.NEW and s["decision"] != "rejected"
