@@ -6,7 +6,9 @@ neighbours, names, style, prompts, model and settings, so a change to any of the
 
 import hashlib
 import json
+import logging
 import re
+import time
 from collections.abc import Callable
 from typing import Literal, Protocol
 
@@ -19,6 +21,10 @@ from .numbers import conversions
 from .learn import Edit, Proposal, corrections
 from .terms import Hit
 from .tm import Match
+
+
+log = logging.getLogger(__name__)
+RETRY_WAITS = (1, 4, 10)  # seconds. A local server drops a connection now and then, and is back at once.
 
 
 class LLMError(RuntimeError):
@@ -96,8 +102,9 @@ Answer with JSON: {{"names": [{{"english": "...", "chinese": "...", "type": "Hor
 LEARN_SYSTEM = """You study how an editor corrected English to Chinese translations. The target language is {language}.
 For each correction, give what a translator should learn from it for other articles. One correction is enough. Ignore names and typing mistakes.
 kind "term": an English word or phrase and the Chinese the editor chose for it. Give english exactly as in the source, wrong exactly as in the machine text and chinese exactly as in the final text.
+The Chinese must mean that English and nothing more. If "sold twice" becomes 兩度出售, then sold is 出售, not 兩度出售. Skip grammar words such as will or the.
 Give the shortest phrase that carries the choice, never the whole sentence. When "It is one of the main risks." changes from 這是主要風險之一 to 此乃最大隱憂之一, that is main risks, 主要風險 and 最大隱憂.
-kind "style": a habit that does not depend on one English phrase. Give wrong (the exact Chinese the editor removed), chinese (the exact Chinese the editor put in its place, empty if only removed) and rule.
+kind "style": a habit that is likely to come up again whatever the English says, not a rewording of this sentence. Give wrong (the exact Chinese the editor removed), chinese (the exact Chinese the editor put in its place, empty if only removed) and rule.
 rule is one short English instruction for a translator that says when it applies, for example: In a table, write per cent as %, not 百分之.
 Copy wrong and chinese as the shortest exact piece that the edits share. For 百分之五 to 5% and 百分之八 to 8%, that is 百分之 and %.
 Leave english empty for a style and rule empty for a term. Answer with an empty list only when nothing carries over to another article.
@@ -171,17 +178,27 @@ class Client:
         }
         return body | {"reasoning_effort": reasoning} if reasoning else body
 
+    def _post(self, body: dict) -> httpx.Response:
+        for wait in (*RETRY_WAITS, None):
+            try:
+                return self._http.post("chat/completions", json=body)
+            except (httpx.NetworkError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as e:
+                if wait is None:
+                    raise
+                log.warning("no connection to the model server (%s), trying again in %s s", type(e).__name__, wait)
+                time.sleep(wait)
+
     def _send(self, body: dict) -> str:
         model = body["model"]
         without = {k: v for k, v in body.items() if k != "reasoning_effort"}
         if model in self._without_reasoning:
             body = without
         try:
-            r = self._http.post("chat/completions", json=body)
+            r = self._post(body)
             if r.status_code == 400 and "reasoning_effort" in body and re.search("think|reason", r.text):
                 # Ollama refuses the setting for models that cannot think.
                 self._without_reasoning.add(model)
-                r = self._http.post("chat/completions", json=without)
+                r = self._post(without)
         except httpx.HTTPError as e:
             raise LLMError(f"{model} did not answer ({type(e).__name__}).") from e
         if r.is_error:

@@ -65,6 +65,16 @@ def _mentions(text: str, english: str) -> bool:
     return bool(re.search(rf"(?<!\w){re.escape(english)}(?!\w)", text, re.I))
 
 
+_COUNT = re.compile(r"[0-9兩二三四五六七八九十百千](?=[度次場匹個倍成日周年歲名位])")
+_NUMBER_WORD = re.compile(
+    r"\d|\b(once|twice|double|triple|half|first|second|third|pair|couple|dozen|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand)", re.I)
+
+
+def _adds_a_count(english: str, chinese: str) -> bool:
+    """"sold" is not 兩度出售. Learned that way, it would put "twice" where the source has none."""
+    return bool(_COUNT.search(chinese)) and not _NUMBER_WORD.search(english)
+
+
 def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -> list[Suggestion]:
     edits = corrections(sentences)
     kept: dict[tuple[str, str, str, str], Suggestion] = {}
@@ -104,11 +114,13 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             continue
         # A person who confirms a sentence has accepted its names, so an unedited one counts too.
         evidence = [s for s in sentences if applies(s) and uses(s)] if is_name else [e for e in edits if shows(e)]
-        if not evidence:
-            continue
+        if len(evidence) < (MIN_EDITS if p.kind == "style" and not chinese else 1):
+            continue  # Leaving a word out once says little.
         soft = False
         if p.kind == "term":
             against = [s for s in sentences if applies(s) and not uses(s)]
+            if not is_name and (_adds_a_count(english, chinese) or (english.islower() and " " not in english and len(against) >= len(evidence))):
+                continue
             # Other confirmed wording means that the English has more than one good translation.
             soft = not is_name and (len(evidence) < MIN_EDITS or bool(against))
             current = [h for h in terms.find(english) if h.text.lower() == english.lower()]

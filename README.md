@@ -82,7 +82,7 @@ A horse, jockey, trainer or race keeps its English name unless a list, a similar
 | Preferred wording: anything less certain | The model is told to prefer it, only in sentences with that English. Nothing enforces it |
 | Style rule | Joins the house style of new projects |
 
-Editing or reopening the sentence removes a waiting lesson that rests on it alone.
+Read each lesson before you approve it. Code drops a lesson that adds a count, or a common word that your confirmed sentences translate in several ways, but it can't judge meaning. Editing or reopening the sentence removes a waiting lesson that rests on it alone.
 
 To test the benefit, translate a new article twice, with and without approved suggestions. Leave translation memory off both times, then upload your own version to each project to compare similarity and names.
 

@@ -53,7 +53,8 @@ class FakeModels:
 
 
 @pytest.fixture
-def models():
+def models(monkeypatch):
+    monkeypatch.setattr("app.llm.RETRY_WAITS", (0, 0))
     return FakeModels()
 
 
@@ -125,6 +126,15 @@ def test_confirmed_edit_is_reused_and_logged(api, models):
     assert (s["target"], s["origin"], len(models.calls)) == ("息率上升。", "tm", calls)
     log = api.get("/api/feedback/export").text
     assert "house style" in log and "edited" in log
+
+
+def test_a_dropped_connection_is_tried_again(api, models):
+    def drop_once():
+        models.on_call = lambda: None
+        raise httpx.ConnectError("reset")
+
+    models.on_call = drop_once
+    assert finish(api, start(api, "Rates rose."))["segments"][0]["score"] == 100
 
 
 def test_server_outage_keeps_progress(api, models):
@@ -352,6 +362,18 @@ def test_approved_name_overrides_the_uploaded_list(api, models):
 
     api.post(f"/api/suggestions/{s['id']}", json={"status": "pending"})
     assert next(t for t in api.get("/api/termbases").json() if t["learned"])["terms"] == 0
+
+
+def test_lessons_that_say_more_than_the_edit_are_dropped(api, models):
+    p = edited(api, models, ("The house will be sold twice.", "這房子將被賣兩次。", "房子會兩度出售。"), ("Rates will rise.", "利率將上升。", "利率將上升。"))
+    found = learn(
+        api, models, p,
+        WORDING | {"english": "sold", "chinese": "兩度出售"},  # the count belongs to "twice"
+        WORDING | {"english": "sold twice", "chinese": "兩度出售"},
+        WORDING | {"english": "will", "chinese": "會"},  # a common word that another sentence translates differently
+        WORDING | {"kind": "style", "wrong": "這", "rule": "Drop 這."},  # left out only once
+    )
+    assert [s["english"] for s in found] == ["sold twice"]
 
 
 def test_a_word_is_required_only_when_every_confirmed_sentence_agrees(api, models):
