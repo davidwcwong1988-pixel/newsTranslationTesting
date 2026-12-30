@@ -81,13 +81,14 @@ def test_names_match_by_capitals_plurals_and_possessives():
 
 
 def test_a_name_without_chinese_stays_in_english():
-    lists = [Term("Amber Kite", "", kind="Horse", japanese="アンバーカイト"), Term("Amber", "琥珀", kind="Horse"), Term("Sunday", "", kind="Horse")]
+    lists = [Term("Amber Kite", "", aliases=("Amber Kyte",), kind="Horse", japanese="アンバーカイト"), Term("Amber", "琥珀", kind="Horse"), Term("Sunday", "", kind="Horse")]
     source = "Amber Kite won on Sunday"
     hits = TermIndex(lists).find(source)
     assert [h.text for h in hits] == ["Amber Kite", "Sunday"]  # not Amber, a different horse
     def found(target):
         return [(i.severity, i.needs_human, "アンバーカイト" in i.message) for i in check(source, target, HK, hits)]
     assert found("Amber Kite周日勝出") == [("info", False, True)]
+    assert found("Amber Kyte周日勝出") == [("info", False, True)]
     assert found("琥珀風箏周日勝出") == [("info", True, True)]
     other = TermIndex([*lists, Term("Amber Kite", "琥珀風箏", kind="Horse", termbase="b")])
     assert other.find(source)[0].allowed == ("琥珀風箏",)

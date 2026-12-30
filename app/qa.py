@@ -48,7 +48,7 @@ def check(source: str, target: str, lang: TargetLang, hits: list[Hit]) -> list[I
         if not hit.allowed:
             japanese = f" ({hit.term.japanese})" if hit.term.japanese else ""
             unknown = f"The lists have no Chinese name for {hit.text}{japanese}"
-            if hit.text in target:
+            if any(name in target for name in (hit.text, hit.term.source, *hit.term.aliases)):
                 add("terminology", Severity.INFO, f"{unknown}, so it stays in English.")
             elif len(re.findall(r"\b[A-Z]", hit.text)) > 1:  # One capital may be an ordinary word, such as Sunday.
                 add("terminology", Severity.INFO, f"{unknown}, but it is not in English here. Check it.", True)
