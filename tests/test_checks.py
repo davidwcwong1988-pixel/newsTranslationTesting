@@ -56,6 +56,14 @@ def test_script_check():
     assert wrong_script("這個国家", HK) == "国"
     assert wrong_script("他看着后面的台灣", HK) == ""
     assert wrong_script("这个國家", TargetLang.SIMPLIFIED) == "國"
+    assert wrong_script("香港打吡由坂本策騎", HK) == ""
+
+
+def test_script_check_accepts_the_spelling_of_a_listed_name():
+    hits = TermIndex([Term("Example Lamp", "範例燈胆", termbase="Co")]).find("Example Lamp won again")
+    assert check("Example Lamp won again", "範例燈胆再勝", HK, hits) == []
+    issues = check("Example Lamp won again", "範例燈胆发力再勝", HK, hits)
+    assert [i.message for i in issues] == ["Simplified characters found: 发"]
 
 
 def test_longest_term_wins_and_specific_list_wins():

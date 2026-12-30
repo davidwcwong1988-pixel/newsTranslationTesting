@@ -9,7 +9,7 @@ from .terms import Hit
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _KEEP = re.compile(r"\{\{?[\w.]+\}?\}|%\d*\$?[sd]\b|</?[A-Za-z][^<>]*>|https?://[^\s，。）)]+|[\w.+-]+@[\w-]+\.[\w.]+")
-_HK_VARIANTS = set("着户温烟卧叙黄兖煳煺睃")
+_HK_VARIANTS = set("着户温烟卧叙黄兖煳煺睃吡坂")
 
 
 def _encodes(char: str, codec: str) -> bool:
@@ -74,7 +74,10 @@ def check(source: str, target: str, lang: TargetLang, hits: list[Hit]) -> list[I
     if cjk and leftover:
         add("untranslated", Severity.MAJOR, f"English words left in: {', '.join(sorted(leftover))}.")
 
-    if wrong := wrong_script(target, lang):
+    unlisted = target  # A listed name is right as it is written in the list.
+    for name in sorted((a for hit in hits for a in hit.allowed), key=len, reverse=True):
+        unlisted = unlisted.replace(name, " ")
+    if wrong := wrong_script(unlisted, lang):
         script = "Simplified" if lang == TargetLang.TRADITIONAL_HK else "Traditional"
         add("script", Severity.MAJOR, f"{script} characters found: {wrong}")
     return issues
