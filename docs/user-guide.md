@@ -149,7 +149,7 @@ Apart from names, the app doesn’t learn to spot a mistake that only you notice
 
 ### When corrections aren’t enough
 
-This step is planned and hasn’t started. If more and more sentences need correcting, even with good lists and lessons, a data scientist can train the machine itself.
+This step is only part of the design and isn’t in use. If more and more sentences need correcting, even with good lists and lessons, a data scientist can train the machine itself.
 
 ![If corrections are not enough, a data scientist improves the machine](images/data-scientist.png)
 
