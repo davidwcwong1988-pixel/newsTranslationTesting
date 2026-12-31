@@ -38,6 +38,7 @@ Words used: a “segment” is one sentence. “Memory” or “TM” is transla
 - Accuracy: Which mistakes get caught: BUILT
 - Accuracy: What each number can tell you: BUILT
 - Accuracy: Proposed, not built: PLANNED
+- Accuracy: When accuracy drops: PLANNED
 - Plan: Goal and scope: MIXED
 - Plan: System at a glance: PLANNED
 - Plan: Design choice: PLANNED
@@ -194,12 +195,15 @@ Diagram as text, feedback flow, from the machine draft to later articles:
 7. Some seconds later, the model looks for names and compares its draft with the final text. Code keeps only the lessons that the texts prove.
 8. A person approves, rewords or dismisses each lesson. Until then, a lesson changes nothing.
 9. In later articles, the same English reuses the saved Chinese, similar English is shown to the model as an example, approved names and required terms are used and checked, and approved wording and style rules guide the model.
+10. PLANNED, not built: if accuracy still drops, a data scientist fine-tunes the model on confirmed sentences and tests it on articles it has not seen. If it does better, the new model writes the drafts in step 1.
 
 ## Feedback rules: How a correction prevents the same mistake
 
 Status: BUILT. This describes the app as it runs now.
 
-Qwen isn’t retrained. The app stores what a person confirmed and approved, and gives it back to Qwen with every later sentence that it fits. Code then checks the parts that can be checked.
+None of this retrains Qwen. The app stores what a person confirmed and approved, and gives it back to Qwen with every later sentence that it fits. Code then checks the parts that can be checked.
+
+**Planned, not built:** if accuracy drops and these corrections no longer hold it up, a data scientist fine-tunes the model on confirmed sentences. The steps are at the end of Accuracy.
 
 | What is stored | When it is used | What the app does | Can the mistake return? |
 | --- | --- | --- | --- |
@@ -453,6 +457,50 @@ Status: PLANNED. This is a proposal. The app does not work this way yet, except 
 | Show the reviewer the sentences before and after | Whether context helps it find more |
 | Measure two or three new articles that have human versions | How the app does on text it wasn’t tuned on |
 
+## Accuracy: When accuracy drops
+
+Status: PLANNED. This is a proposal. The app does not work this way yet, except where the text says “today”.
+
+This is a plan, and none of it is built. Corrections, term lists and lessons deal with everyday mistakes. When they no longer hold accuracy up, a data scientist looks for the cause and fine-tunes the model if that would help.
+
+Diagram as text, who acts when accuracy drops:
+
+All of this is planned. None of it is built.
+1. The editor corrects and confirms every sentence, with a reason.
+2. The app owner checks how many of the last 100 sentences needed no change.
+3. Has accuracy dropped? If not, carry on as before. If it has, go to step 4.
+4. The app owner undoes a recent change, or corrects term lists, lessons and style rules.
+5. Is it still low? If not, carry on as before. If it is, the app owner calls the data scientist.
+6. The data scientist finds the cause, and fine-tunes the model on confirmed sentences if that would help.
+7. The data scientist tests: the old and the new model translate the same articles, which were kept out of the training.
+8. The app owner decides, and switches only if the new model did better.
+9. The new model goes live under its own name, and the old model is kept for going back.
+
+| Role | When | What they do |
+| --- | --- | --- |
+| Editor | Every article | Corrects and confirms each sentence, and gives a reason. These sentences are the evidence, and later the training examples |
+| App owner | After every 100 sentences | Watches for a drop, tries the everyday fixes, calls the data scientist, and decides whether a new model goes live |
+| Data scientist | When the everyday fixes haven’t worked | Finds the cause, prepares the examples, fine-tunes the model and tests it against the old one |
+
+### What counts as a drop
+
+These limits are proposals, because the app doesn’t follow accuracy over time yet.
+
+- **Warning:** of the last 100 sentences decided, the share confirmed without a change is at least 10 points below the starting level. The starting level comes from the first 100 to 200 sentences. Sentences reused from memory don’t count.
+- **Check:** translate a fixed set of test articles again, with memory and saved drafts off, and compare them with their human versions. If they are worse too, a change to the app, its lists or the model is the likely cause. If they aren’t, the new articles are probably of a different kind.
+- **Not the quality score:** Qwen reviews its own work, so its score can stay high while mistakes increase.
+
+### What the data scientist does
+
+1. **Find the cause.** Sort the corrected sentences by kind of mistake. Wrong names and numbers belong in term lists and code checks. Fine-tuning suits wrong meaning and style that keep coming back.
+2. **Prepare the examples.** The feedback export has the English, the draft, the final Chinese, the score and the reason. Use only confirmed sentences, and check that the articles may be used for training.
+3. **Keep the test articles out.** An article used for training can’t show whether the model improved.
+4. **Fine-tune a small add-on.** This method, called LoRA, trains a small extra file and leaves the original model unchanged.
+5. **Compare both models on the test articles.** Use the human versions and count the sentences that need correcting. The new model must do better overall, with no more wrong names or numbers than before.
+6. **Hand over.** Give the new model its own name, so the app doesn’t reuse drafts saved from the old one. Keep the old model.
+
+**Check before the first fine-tuning:** [Unsloth’s guide](https://unsloth.ai/docs/models/qwen4/train) says its lightest method for Qwen4-35B-A3B needs 8 GB of graphics memory and 32 GB of ordinary memory. A short trial must show whether it works on the app’s own computer. It must also show that the model server can load the result. Renting a larger computer would send article text off the PC, so that needs the app owner’s approval.
+
 ---
 
 # Part: Plan
@@ -479,6 +527,7 @@ The proof of concept must answer one question: can a local model with entity lis
 | Trados-style memory, TMX and XLIFF | Built | Undo a memory entry when its approval is withdrawn |
 | Accuracy against a human translation | One reference per project | Compare runs of the same article |
 | Learn from a person’s edits | Built: each confirmed edit is compared with the draft, and its lesson is used only once approved | Keep, and measure the benefit on new articles |
+| A data scientist fine-tunes the model if accuracy drops | Not built, and nobody does this yet | Add, for when lists and lessons are not enough |
 
 **Out of scope:** other language pairs, PDF input, cloud models, several users, and content the source doesn’t contain.
 
@@ -727,6 +776,8 @@ Qwen currently reviews its own translations, so scores run high. In an early tes
 
 The app doesn’t work out the last two measures yet. The pass marks are starting proposals. Set them properly after the first 100 to 200 reviewed sentences.
 
+**When accuracy drops (planned):** the app owner first tries the everyday fixes. If accuracy stays low, a data scientist finds the cause and fine-tunes the model if that would help. The steps, the roles and the proposed limits are at the end of Accuracy.
+
 **Rules for a fair test**
 
 - Turn translation memory off for the run.
@@ -808,6 +859,7 @@ The remaining name rule comes first, because it doesn’t depend on the new layo
 4. **Worker and API.** Move both onto the new store and remove the old project routes. *Check:* the existing tests pass after moving to the new routes, including outage and restart.
 5. **Screen.** Show the machine’s draft and score beside the person’s text, and add a run comparison. *Check:* a person can compare two runs of one article.
 6. **Accuracy test.** Run two or three new articles with memory off, each with and without approved suggestions. *Check:* every measure in the table above has a number.
+7. **Accuracy watch.** Show the share of sentences confirmed without a change, for every 100 sentences decided, so that a drop is seen and the data scientist can be called. *Check:* the figure matches a count made by hand from the feedback export.
 
 Old projects stay in the backup file and don’t appear in the new version. Translating those articles again takes minutes.
 
@@ -824,3 +876,6 @@ The spec uses the assumption in the right-hand column until the project owner de
 | When does a second model take over reviewing? | After the first accuracy test, if scores don’t match the edits |
 | Will more than one person use the app? | No. Sharing it needs sign-in and a record of who decided what |
 | Can two or three more articles with human translations be supplied? | Yes. Without them, step 6 can’t start |
+| What counts as a drop in accuracy? | Of the last 100 sentences, the share confirmed without a change is at least 10 points below the starting level |
+| Who notices a drop and calls the data scientist? | The app owner, after trying the everyday fixes |
+| May fine-tuning use a rented computer? | No. Article text stays on the PC unless the app owner approves it |

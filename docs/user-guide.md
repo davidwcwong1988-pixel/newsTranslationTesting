@@ -147,6 +147,14 @@ The machine itself doesn’t change. The app keeps what you confirmed and approv
 
 Apart from names, the app doesn’t learn to spot a mistake that only you noticed, so keep reading every sentence.
 
+### When corrections aren’t enough
+
+This step is planned and hasn’t started. If more and more sentences need correcting, even with good lists and lessons, a data scientist can train the machine itself.
+
+![If corrections are not enough, a data scientist improves the machine](images/data-scientist.png)
+
+You don’t need to do anything extra. The sentences you confirm become the training examples, so correct them fully and give a reason. If you notice the drafts getting worse, tell the person who runs the app.
+
 ## If something goes wrong
 
 | Problem | What to do |
