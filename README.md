@@ -2,6 +2,11 @@
 
 A local English to Chinese translation workbench. It runs in Docker and uses models on your own PC. Document text is not sent to a cloud service.
 
+More documents:
+
+- [User guide](docs/user-guide.md): how to review sentences and give feedback, with pictures.
+- [Technical spec](docs/technical-spec.md): how the app works now, how accuracy is measured, and what is planned. Each section says whether it is built or planned, so a language model can read it too.
+
 ## Start it
 
 You need Docker Desktop. In this folder, in PowerShell:
