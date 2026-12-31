@@ -206,7 +206,7 @@ async function editorView(id) {
         : !e.names ? "None of the names in your term lists is in this text. Select a name in a sentence to mark it."
         : `${e.right} of ${count(e.names, "name")} right.${e.right_before !== e.right ? ` Before your edits it was ${e.right_before} of ${e.names}.` : ""} Counts the names in your term lists and the ones you mark.`),
       box("Quality score", scored.length ? Math.round(scored.reduce((sum, s) => sum + s.score, 0) / scored.length) : null,
-        scored.length ? `Average of ${count(scored.length, "sentence")} that the reviewer model has read as they are now.` : "No sentence has been read by a reviewer model as it is now."));
+        scored.length ? `Average of ${count(scored.length, "sentence")}. A sentence you edit drops out, because the reviewer model has not read the new text.` : "No sentence has a quality score."));
   }
   function accuracyPanel() {
     const a = project.accuracy;
@@ -319,8 +319,8 @@ async function editorView(id) {
       el("section", {}, el("h2", {}, "Entities"),
         names.length && !busy ? el("div", {}, el("span", { class: "points" }, String(names.filter((t) => t.right).length)), ` of ${count(names.length, "name")} right`) : null,
         el("ul", {}, names.map(term)),
-        el("p", { class: "small muted" }, "Is a name missing or wrong? Select it in the English above, or ",
-          el("button", { class: "small", disabled: busy, onclick: () => openMark("") }, "type it"))),
+        el("p", { class: "small muted" }, "Is a name missing or wrong? Select it in the English above, or type it."),
+        el("button", { class: "small", disabled: busy, onclick: () => openMark("") }, "Mark a name")),
       el("section", {}, el("h2", {}, "Estimated quality"),
         s.score != null ? el("div", {}, el("span", { class: "points" }, String(s.score)), " / 100")
           : el("p", { class: "muted small" }, s.origin === "tm" ? "Not scored. A person approved this sentence before." : "Not scored. No reviewer model has read this version."),
