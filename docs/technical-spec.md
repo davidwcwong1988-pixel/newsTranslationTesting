@@ -52,6 +52,7 @@ Words used: a “segment” is one sentence. “Memory” or “TM” is transla
 - Plan: Running it: BUILT
 - Plan: Build order: PLANNED
 - Plan: Open questions: PLANNED
+- Plan: Changes from the design review: PLANNED
 
 ---
 
@@ -300,7 +301,7 @@ These are proposals, and none is built. The first two matter most, because they 
 
 | What happens now | Proposed change |
 | --- | --- |
-| Reject, Undo decision and Translate again leave the earlier Chinese in memory. The only way to correct it is to confirm better text | Remove the memory entry when its approval is withdrawn |
+| Reject, Undo decision and Translate again leave the earlier Chinese in memory. The only way to correct it is to confirm better text | Remove the memory entry when its approval is withdrawn or its Chinese is rejected, even if it was imported |
 | A sentence that still has a major error can be confirmed with no warning | Ask once before confirming a sentence with a critical or major error |
 | An approved preferred wording never becomes required, so if Qwen ignores it, the same mistake returns with no mark | Suggest it again as a required term once two corrections agree, and add a minor note whenever a draft doesn’t use it |
 | After an edit, the machine’s score disappears | Keep showing the draft’s score beside the edited version |
@@ -486,7 +487,7 @@ This is covered in the design only. No fine-tuning code is needed.
 
 These limits are proposals, because the app doesn’t follow accuracy over time yet.
 
-- **Warning:** of the last 100 sentences decided, the share confirmed without a change is at least 10 points below the starting level. The starting level comes from the first 100 to 200 sentences. Sentences reused from memory don’t count.
+- **Warning:** of the last 100 sentences decided, the share confirmed without a change is at least 10 points below the starting level. The starting level comes from the first 100 to 200 sentences. Sentences reused from memory and repeats within an article don’t count. A sentence that was translated again counts as changed.
 - **Check:** translate a fixed set of test articles again, with memory and saved drafts off, and compare them with their human versions. If they are worse too, a change to the app, its lists or the model is the likely cause. If they aren’t, the new articles are probably of a different kind.
 - **Not the quality score:** Qwen reviews its own work, so its score can stay high while mistakes increase.
 
@@ -583,7 +584,7 @@ Status: PLANNED. This is a proposal. The app does not work this way yet, except 
 
 **Planned, not built.** Today, each sentence is one row in the `segment` table.
 
-Every value has one writer. Five things can change later: a run’s queue status, a memory entry, a suggestion’s approval, a marked name, and a document’s reference or hidden flag. Everything else is added once and kept.
+Every value has one writer. Six things can change later: a run’s queue status, a lesson check’s status, a memory entry, a suggestion’s approval, a marked name, and a document’s reference or hidden flag. Everything else is added once and kept.
 
 | Record | Holds | Written by |
 | --- | --- | --- |
@@ -592,13 +593,14 @@ Every value has one writer. Five things can change later: a run’s queue status
 | Draft | One machine text for one sentence, with its code checks | Worker |
 | Review | The reviewer’s errors for one draft | Worker |
 | Decision | What a person did, their text and their reason | Person |
+| Lesson check | Whether one confirmed sentence has been read for lessons: queued, reading, done or failed. After a restart, “reading” counts as queued | Added when the person confirms; status by the worker |
 | List version | One upload of an entity list | Upload |
 | Memory entry | Approved English and Chinese pair, and the decision it came from | Decisions and TMX import |
 | Suggestion | A proposed name or style rule, its evidence, and whether it was approved | Proposed by the app; approved, reworded or dismissed by the person |
 | Mark | A name that a person marked in one run: the English, its Chinese (empty means keep the English) and its type | Person |
 | Saved answer | One model answer and a fingerprint of the request that produced it | Worker |
 
-A retry or a retranslate request may put a run back in the queue. That is the only time a person’s action changes the status.
+A retry or a retranslate request may put a run back in the queue. That is the only time a person’s action changes the status. “Look again” does the same for a lesson check.
 
 ```python
 @dataclass(frozen=True)
@@ -658,7 +660,7 @@ Diagram as text, path of one sentence:
 5. The model fixes the draft once. The fix is checked and reviewed. It is kept only if it scores higher. Go to step 6 even if an error remains.
 6. A person decides. If the person asks for another version, go back to step 2.
 
-After the fix is reviewed, the sentence goes to a person even if an error remains. The fix is shown only if it scores higher than the first draft.
+After the fix is reviewed, the sentence goes to a person even if an error remains. The fix is shown only if it scores higher than the first draft. In the plan, the first draft also stays on screen while the fix waits for its review, or if that review can’t be read.
 
 The next step is a pure function of the stored records, so there is no stage to keep in sync. After a crash, the worker asks the same question again and carries on.
 
@@ -679,7 +681,9 @@ def next_step(drafts: list[Draft], decision: Decision | None) -> Step:
 
 def current(drafts: list[Draft]) -> Draft:
     latest = [d for d in drafts if d.round == drafts[-1].round]
-    return max(latest, key=points)  # a tie keeps the first draft
+    # A fix counts only once its review can be read. points is the quality score.
+    ready = [d for d in latest if d is latest[0] or (d.review and d.review.status != "unreadable")]
+    return max(ready, key=points)  # a tie keeps the first draft
 ```
 
 - **Order of work:** the worker finishes one kind of step for the whole document before the next. If the reviewer becomes a second model, the PC loads each model at most twice.
@@ -736,7 +740,7 @@ How a correction prevents the same mistake, the exact rules for each button and 
 - **Undo:** “Stop using” removes a suggestion from new projects. Once decided, a suggestion isn’t raised again. Editing or reopening a sentence removes a waiting suggestion that rests on it alone.
 - **Limit:** broad advice, such as “use a livelier tone”, isn’t suggested because code can’t prove it from the text. Add that to the house style by hand.
 
-**Testing the benefit:** translate an article that wasn’t used for learning twice, with and without approved suggestions. Leave translation memory off both times. Upload the human version to both projects and compare names and similarity.
+**Testing the benefit:** translate an article that wasn’t used for learning twice, with and without approved suggestions. Turn translation memory and “Reuse saved drafts” off both times. Upload the human version to both projects and compare similarity. Don’t compare the two name counts in today’s app, because each project counts only the names in its own lists.
 
 ## Plan: Saved drafts
 
@@ -780,9 +784,9 @@ The app doesn’t work out the last two measures yet. The pass marks are startin
 
 **Rules for a fair test**
 
-- Turn translation memory off for the run.
+- Turn translation memory and saved drafts off for the run. A saved draft can contain wording that came from memory.
 - Use articles that played no part in tuning.
-- Compare two runs of the same document that differ in one setting.
+- Compare two runs of the same document that differ in one setting. The planned comparison counts names against one shared set: every name in either run’s lists or marks. A name is right when the run has the Chinese that the human version uses.
 
 ## Plan: Module and API boundaries
 
@@ -803,26 +807,40 @@ class Store:
     def next_run(self) -> Run | None: ...
     def add_draft(self, draft: NewDraft) -> int: ...
     def add_review(self, draft_id: int, review: Review) -> None: ...
+    def finish_run(self, run_id: int, error: str = "") -> None: ...  # ready, failed, or queued again
+    def next_lesson(self) -> LessonWork | None: ...
+    def finish_lesson(self, decision_ids: list[int], ok: bool) -> None: ...
 
     # Person
     def decide(self, new: NewDecision, seen: Seen) -> int: ...  # raises Stale
+    def retry_run(self, run_id: int) -> None: ...
+    def look_again(self, run_id: int) -> int: ...
+    def set_reference(self, document_id: int, text: str) -> None: ...
+    def import_memory(self, lang: TargetLang, pairs: dict[str, str]) -> int: ...
+    def hide(self, document_id: int) -> None: ...
+    def erase(self, document_id: int) -> None: ...
 
     # Reading
+    def documents(self) -> list[DocumentSummary]: ...  # with their runs and progress
     def run_view(self, run_id: int) -> RunView: ...
+    def compare(self, run_ids: list[int]) -> Comparison: ...
 ```
 
-`decide` takes the ids of the draft and decision the person last saw, and refuses if either is out of date. It does everything a decision causes in one transaction: it saves the decision, fills identical sentences and updates memory. Confirming adds the memory entry. Rejecting, reopening or retranslating removes the entry that came from the earlier approval.
+`decide` takes the ids of the draft and decision the person last saw, and refuses if either is out of date. It does everything a decision causes in one transaction: it saves the decision, fills identical sentences and updates memory. Confirming adds the memory entry. Rejecting, reopening or retranslating removes the entry that came from the earlier approval. Rejecting also removes any entry for the same English that has the rejected Chinese, wherever it came from: another run, a TMX file or the old database.
 
 | Route | Change |
 | --- | --- |
 | `POST /api/documents` | New: upload once |
 | `POST /api/documents/{id}/runs` | New: start a run with its settings |
 | `PUT /api/documents/{id}/reference` | Moves from project to document |
+| GET /api/documents | Replaces the project list. Shows each document’s runs, progress, scores and any error |
+| DELETE /api/documents/{id} | Replaces deleting a project. Hides the document, or erases it for good with ?erase=true |
+| POST /api/runs/{id}/retry | Moves from project to run. Continues a stopped run |
 | `GET /api/runs/{id}` | Replaces `GET /api/projects/{id}` |
-| `GET /api/documents/{id}/compare?runs=1,2` | New: names, similarity and changed sentences |
+| `GET /api/documents/{id}/compare?runs=1,2` | New: names counted against one shared set, similarity and changed sentences |
 | `POST /api/segments/{id}/decisions` | Replaces the decision and retranslate routes, and requires the version the person saw |
 | `POST /api/termbases` | Same request, but adds a list version |
-| Memory, export and feedback routes | Unchanged for the user |
+| Memory, export and feedback routes | Unchanged for the user, except that document and XLIFF downloads move from project to run, and the feedback export adds each draft’s origin and round |
 | GET /api/suggestions and POST /api/suggestions/{id} | Unchanged. The route that looks for suggestions moves from project to run |
 | `POST /api/segments/{id}/marks and DELETE /api/marks/{id}` | Unchanged, but a mark belongs to a run instead of a project |
 
@@ -855,10 +873,10 @@ The remaining name rule comes first, because it doesn’t depend on the new layo
 
 1. **Name rule.** Add the one-word rule. *Check:* “Unbelievable scenes” is not read as a horse.
 2. **Records and rules.** Add the new types, `next_step` and `current`. *Check:* tests cover each path in the sentence diagram.
-3. **Store.** Write the new storage in a new database file. Copy entity lists, memory and suggestions across, and keep the old file as a backup. *Check:* each problem listed under Design choice has a test that passes on the new code, and suggestions still work from the kept drafts.
+3. **Store.** Write the new storage in a new database file. Copy across the entity lists, memory, suggestions and feedback log, and the confirmed sentences with their drafts. Keep the old file as a backup. Copied sentences go into hidden documents. They still count as evidence, and each suggestion points to its sentences’ new numbers. Leave out a memory pair if the last decision on it was to reject or undo it. *Check:* each problem listed under Design choice has a test that passes on the new code, no rejected pair is copied, and a third agreeing edit after the move keeps a required term required.
 4. **Worker and API.** Move both onto the new store and remove the old project routes. *Check:* the existing tests pass after moving to the new routes, including outage and restart.
 5. **Screen.** Show the machine’s draft and score beside the person’s text, and add a run comparison. *Check:* a person can compare two runs of one article.
-6. **Accuracy test.** Run two or three new articles with memory off, each with and without approved suggestions. *Check:* every measure in the table above has a number.
+6. **Accuracy test.** Run two or three new articles with memory and saved drafts off, each with and without approved suggestions. *Check:* every measure in the table above has a number.
 7. **Accuracy watch (proposed).** Show the share of sentences confirmed without a change, for every 100 sentences decided, so that a drop is seen. This only counts sentences and includes no fine-tuning. *Check:* the figure matches a count made by hand from the feedback export.
 
 Old projects stay in the backup file and don’t appear in the new version. Translating those articles again takes minutes.
@@ -879,3 +897,20 @@ The spec uses the assumption in the right-hand column until the project owner de
 | What counts as a drop in accuracy? | Of the last 100 sentences, the share confirmed without a change is at least 10 points below the starting level |
 | Who notices a drop and calls the data scientist? | The app owner, after trying the everyday fixes |
 | May fine-tuning use a rented computer? | No. Article text stays on the PC unless the app owner approves it |
+
+## Plan: Changes from the design review
+
+Status: PLANNED. This is a proposal. The app does not work this way yet, except where the text says “today”.
+
+Eight changes were added to the plan on 31 December 2026, after a review that tested it with stand-in model answers. None is built or approved yet. To undo one, put the earlier wording back in the places named.
+
+| Change | Where | Earlier wording |
+| --- | --- | --- |
+| 1. Rejected Chinese leaves memory wherever it came from, and rejected pairs aren’t copied to the new database | Module and API boundaries, Build order step 3, and Gaps in Feedback rules | Only “the entry that came from the earlier approval” was removed. Step 3 copied all of memory |
+| 2. Two runs are compared on one shared set of names | Rules for a fair test, the compare route, and Testing the benefit | “Compare two runs of the same document that differ in one setting”, and “compare names and similarity” |
+| 3. Accuracy tests turn saved drafts off as well as memory | Rules for a fair test, Build order step 6, and Testing the benefit | “Turn translation memory off for the run”, “with memory off”, and “Leave translation memory off both times” |
+| 4. The feedback export shows each draft’s origin and round, and the accuracy watch leaves out repeats | Module and API boundaries, and What counts as a drop in Accuracy | “Unchanged for the user”, and “Sentences reused from memory don’t count” |
+| 5. The move also copies the feedback log and the confirmed sentences behind each suggestion | Build order step 3 | “Copy entity lists, memory and suggestions across”, checked by “suggestions still work from the kept drafts” |
+| 6. A fix isn’t shown until its review can be read | How a sentence moves: the text under the diagram, and `current` | `return max(latest, key=points)`, with no `ready` line |
+| 7. A lesson check records whether a lesson is queued, reading, done or failed | Data model | “Five things can change later”, with no Lesson check row and no “Look again” sentence |
+| 8. A run can finish, fail and be retried, and documents can be listed, hidden and erased | Module and API boundaries | The Store had only `add_document`, `publish_list`, `start_run`, `next_run`, `add_draft`, `add_review`, `decide` and `run_view`. The table had no list, delete or retry route |
