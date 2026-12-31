@@ -6,6 +6,8 @@ More documents:
 
 - [User guide](docs/user-guide.md): how to review sentences and give feedback, with pictures.
 - [Technical spec](docs/technical-spec.md): how the app works now, how accuracy is measured, and what is planned. Each section says whether it is built or planned, so a language model can read it too.
+- [Racing names](racing-names/README.md): 29,369 horses, jockeys, trainers and races of Hong Kong and Japan, ready to upload as a term list.
+- [Samples](samples/README.md): a made-up article to try, and links to published English and Chinese pairs.
 
 ## Start it
 
