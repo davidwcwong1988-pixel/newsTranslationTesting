@@ -6,6 +6,7 @@ const DECISION = { confirmed: ["Confirmed", "good"], rejected: ["Rejected", "bad
 const SEVERITY = { critical: "bad", major: "bad", minor: "warn", info: "warn" };
 const ORIGIN = { tm: "Translation memory", repeat: "Repeated sentence", llm: "Model draft", saved: "Saved model draft, reused because nothing it depends on has changed", llm_fixed: "Model draft, corrected once", human: "Edited by a person" };
 
+const MAX_NAME = 80;  // a longer selection is text to copy, not a name
 const READING = ["queued", "reading"];  // the model has not looked for a lesson yet
 
 let status = { models: [], error: "" };
@@ -21,6 +22,19 @@ function el(tag, attrs = {}, ...children) {
   }
   node.append(...children.flat().filter((c) => c != null && c !== false));
   return node;
+}
+const LETTER = "[\\p{L}\\p{N}]";
+const literal = (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+/** The English with its names underlined, in one style when they are right and another when they are not. */
+function withNames(source, terms) {
+  const names = new Map(terms.filter((t) => t.counts).map((t) => [t.text, t]));
+  if (!names.size) return [source];
+  const longestFirst = [...names.keys()].sort((a, b) => b.length - a.length).map(literal);
+  return source.split(new RegExp(`(?<!${LETTER})(${longestFirst.join("|")})(?!${LETTER})`, "u")).map((part, i) => {
+    const t = i % 2 && names.get(part);
+    return t ? el("mark", { class: t.right ? "right" : "wrong", title: t.right ? "Right in the translation" : "Not right in the translation" }, part) : part;
+  });
 }
 const tag = ([text, tone]) => el("span", { class: `tag ${tone}` }, text);
 
@@ -113,11 +127,11 @@ async function projectsView() {
   const load = async () => {
     const rows = await api("projects");
     table.replaceChildren(rows.length ? el("table", {},
-      el("tr", {}, ["Name", "Into", "Status", "Processed", "Confirmed", "Average quality", ""].map((h) => el("th", {}, h))),
+      el("tr", {}, ["Name", "Into", "Status", "Processed", "Confirmed", "Average quality", "Entity score", ""].map((h) => el("th", {}, h))),
       rows.map((p) => el("tr", {},
         el("td", {}, el("a", { href: `#/projects/${p.id}` }, p.name)), el("td", {}, LANG[p.lang]), el("td", {}, tag(STATUS[p.status])),
         el("td", { class: "num" }, `${p.processed} / ${p.segments}`), el("td", { class: "num" }, `${p.confirmed} / ${p.segments}`),
-        el("td", { class: "num" }, p.average_score ?? "Not scored"),
+        el("td", { class: "num" }, p.average_score ?? "Not scored"), el("td", { class: "num" }, p.entities.score ?? "No names"),
         el("td", {}, el("button", { class: "quiet small", onclick: guard(async () => {
           if (!confirm(`Delete "${p.name}"? Confirmed sentences stay in the translation memory, and model drafts stay saved for reuse.`)) return;
           await api(`projects/${p.id}`, { method: "DELETE" });
@@ -140,7 +154,7 @@ function poll(load) {
 }
 
 async function editorView(id) {
-  let project, suggestions, selected, shown = "", dirty = false, filter = "all";
+  let project, suggestions, selected, shown = "", dirty = false, marking = false, filter = "all";
   const head = el("div"), list = el("div", { class: "segments" }), detail = el("aside", { class: "panel detail" });
   const FILTERS = {
     all: ["All", () => true], human: ["Needs a person", (s) => s.needs_human],
@@ -175,6 +189,7 @@ async function editorView(id) {
       ...(project.status === "failed" ? [el("div", { class: "notice bad row spread" }, `${project.error} Finished sentences are saved.`,
         el("button", { onclick: guard(() => act(`projects/${id}/retry`, {})) }, "Continue"))] : []),
       ...(done < all.length ? [el("label", {}, `${done} of ${all.length} sentences processed`, el("progress", { max: all.length, value: done }))] : []),
+      scores(),
       accuracyPanel(),
       el("details", { class: "small" }, el("summary", {}, "Word count by match"), el("table", {},
         el("tr", {}, ["Match", "Sentences", "Words"].map((h) => el("th", {}, h))),
@@ -182,6 +197,16 @@ async function editorView(id) {
       el("div", { class: "row", style: "margin:12px 0" }, Object.entries(FILTERS).map(([key, [name, test]]) =>
         el("button", { class: filter === key ? "primary" : "", "aria-pressed": String(filter === key), onclick: () => { filter = key; renderHead(); renderList(); } },
           `${name} (${all.filter(test).length})`)), el("span", { class: "muted small" }, `${confirmed} of ${all.length} confirmed`)));
+  }
+  function scores() {
+    const e = project.entities, scored = project.segments.filter((s) => s.stage === "done" && s.score != null);
+    const box = (name, points, text) => el("div", {}, el("h2", {}, name), points == null ? "" : [el("span", { class: "points" }, String(points)), " / 100"], el("p", { class: "muted small" }, text));
+    return el("div", { class: "panel cols scores" },
+      box("Entity score", e.score, !project.segments.some((s) => s.stage === "done") ? "Counted as sentences are finished."
+        : !e.names ? "None of the names in your term lists is in this text. Select a name in a sentence to mark it."
+        : `${e.right} of ${count(e.names, "name")} right.${e.right_before !== e.right ? ` Before your edits it was ${e.right_before} of ${e.names}.` : ""} Counts the names in your term lists and the ones you mark.`),
+      box("Quality score", scored.length ? Math.round(scored.reduce((sum, s) => sum + s.score, 0) / scored.length) : null,
+        scored.length ? `Average of ${count(scored.length, "sentence")} that the reviewer model has read as they are now.` : "No sentence has been read by a reviewer model as it is now."));
   }
   function accuracyPanel() {
     const a = project.accuracy;
@@ -198,21 +223,23 @@ async function editorView(id) {
   }
   function stateTags(s) {
     if (s.stage !== "done") return [tag([STAGE[s.stage], ""])];
+    const names = s.terms.filter((t) => t.counts), right = names.filter((t) => t.right).length;
     return [s.decision !== "pending" ? tag(DECISION[s.decision]) : s.needs_human ? tag(["Needs a person", "bad"]) : tag(["Draft", ""]),
       s.score != null && tag([`Quality ${s.score}`, s.score >= 90 ? "good" : s.score >= 75 ? "warn" : "bad"]),
+      names.length > 0 && tag([`Entities ${right}/${names.length}`, right === names.length ? "good" : "bad"]),
       s.origin === "tm" && tag(["TM 100%", "good"]),
       lessonsFrom(s).some((l) => l.status === "pending") && tag(["Lesson", "warn"])];
   }
   function select(segment) {
     if (dirty && !confirm("Leave this sentence? Your edit is not confirmed.")) return;
-    selected = segment.id; dirty = false;
+    selected = segment.id; dirty = marking = false;
     renderList(); renderDetail();
   }
   function renderList() {
     const rows = project.segments.filter(FILTERS[filter][1]);
     list.replaceChildren(...(rows.length ? rows.map((s) =>
       el("button", { class: "segment", "aria-current": s.id === selected && "true", onclick: () => select(s) },
-        el("span", { class: "muted small" }, String(s.ord + 1)), el("span", { lang: "en" }, s.source),
+        el("span", { class: "muted small" }, String(s.ord + 1)), el("span", { lang: "en" }, withNames(s.source, s.terms.filter((t) => !t.right && s.stage === "done"))),
         el("span", { lang: project.lang }, s.target), el("span", { class: "state" }, stateTags(s))))
       : [el("p", { class: "muted", style: "padding:16px;margin:0" }, "No sentences here.")]));
   }
@@ -220,7 +247,7 @@ async function editorView(id) {
     const s = project.segments.find((x) => x.id === selected);
     const lessons = lessonsFrom(s);
     const key = JSON.stringify([s, lessons]);
-    if (key === shown || dirty) return;
+    if (key === shown || dirty || marking) return;
     shown = key;
     const busy = s.stage !== "done";
     const target = el("textarea", { lang: project.lang, rows: 4, "aria-label": "Translation", disabled: busy, oninput: () => (dirty = target.value !== s.target) });
@@ -237,10 +264,49 @@ async function editorView(id) {
       poll(load);
       if (action === "confirm") detail.addEventListener("rendered", () => detail.querySelector("textarea").focus(), { once: true });
     });
+    const source = el("p", { lang: "en", onmouseup: () => {
+      const picked = getSelection(), text = picked.toString().trim();
+      if (!busy && text && text.length <= MAX_NAME && source.contains(picked.anchorNode) && source.contains(picked.focusNode)) openMark(text);
+    } }, withNames(s.source, busy ? [] : s.terms));
+    const markForm = el("div");
+    const openMark = (text) => {
+      const whole = text && s.source.match(new RegExp(`${LETTER}*${literal(text)}${LETTER}*`, "u"))?.[0];
+      const known = s.terms.find((t) => t.mark && t.text === whole);
+      const english = el("input", { required: true }), chinese = el("input", { lang: project.lang, placeholder: "Empty keeps the English name" });
+      const type = el("select", {}, ["Horse", "Jockey", "Trainer", "Race", "Other"].map((t) => el("option", {}, t)));
+      english.value = whole ?? text;
+      if (known) { chinese.value = known.dnt ? "" : known.allowed[0]; type.value = known.type || "Other"; }
+      marking = true;
+      markForm.replaceChildren(el("form", { class: "mark-form", onsubmit: guard(async () => {
+        const edit = dirty ? target.value : null;
+        await api(`segments/${s.id}/marks`, { json: { english: english.value, chinese: chinese.value, type: type.value } });
+        await refresh(edit);
+      }) }, el("strong", {}, "Mark a name"), el("label", {}, "English", english), el("label", {}, "Right Chinese", chinese), el("label", {}, "Type", type),
+        el("p", { class: "small muted" }, "Counts in the entity score of every sentence here with this name. Translate again uses it, and after you confirm the sentence it waits under Suggestions for new articles."),
+        el("div", { class: "row" }, el("button", { class: "primary" }, "Save"),
+          el("button", { type: "button", onclick: () => { marking = false; markForm.replaceChildren(); } }, "Cancel"))));
+      (text ? chinese : english).focus();
+    };
+    /** Load the new names without losing a translation that is being edited. */
+    const refresh = async (edit) => {
+      dirty = marking = false; shown = "";
+      await load();
+      if (edit == null) return;
+      const box = detail.querySelector("textarea");
+      box.value = edit; box.dispatchEvent(new Event("input"));
+    };
+    const names = s.terms.filter((t) => t.counts), others = s.terms.filter((t) => !t.counts);
+    const term = (t) => el("li", {}, t.counts && !busy && tag(t.right ? ["Right", "good"] : ["Not right", "bad"]), " ", el("strong", {}, t.text), t.preferred && " (preferred)", ": ",
+      t.dnt || !t.allowed.length ? "keep in English" : el("span", { lang: project.lang }, t.allowed.join(" / ")),
+      el("span", { class: "muted small" }, ` ${t.termbase}${t.allowed.length ? "" : ", no Chinese listed"} `),
+      t.mark > 0 && el("button", { class: "quiet small", onclick: guard(async () => {
+        const edit = dirty ? target.value : null;
+        await api(`marks/${t.mark}`, { method: "DELETE" }); await refresh(edit);
+      }) }, "Remove mark"));
     detail.onkeydown = (e) => { if (e.ctrlKey && e.key === "Enter" && !busy) decide("confirm")(e); };
     detail.replaceChildren(
       el("div", { class: "row spread" }, el("h2", {}, `Sentence ${s.ord + 1}`), el("span", { class: "row" }, stateTags(s))),
-      el("p", { lang: "en" }, s.source), target,
+      source, markForm, target,
       el("p", { class: "muted small", style: "margin-top:6px" }, busy ? "The model is working on this sentence." :
         `${ORIGIN[s.origin] ?? ""}${["llm", "saved"].includes(s.origin) && s.match_percent ? `, guided by a ${s.match_percent}% memory match` : ""}`),
       el("label", {}, "Reason or instruction", reason),
@@ -250,15 +316,18 @@ async function editorView(id) {
         el("button", { disabled: busy, onclick: guard(() => act(`segments/${s.id}/retranslate`, { instruction: reason.value })) }, "Translate again"),
         s.decision !== "pending" && el("button", { class: "quiet", onclick: decide("reopen") }, "Undo decision")),
       lessonPanel(s, lessons),
+      el("section", {}, el("h2", {}, "Entities"),
+        names.length && !busy ? el("div", {}, el("span", { class: "points" }, String(names.filter((t) => t.right).length)), ` of ${count(names.length, "name")} right`) : null,
+        el("ul", {}, names.map(term)),
+        el("p", { class: "small muted" }, "Is a name missing or wrong? Select it in the English above, or ",
+          el("button", { class: "small", disabled: busy, onclick: () => openMark("") }, "type it"))),
       el("section", {}, el("h2", {}, "Estimated quality"),
         s.score != null ? el("div", {}, el("span", { class: "points" }, String(s.score)), " / 100")
           : el("p", { class: "muted small" }, s.origin === "tm" ? "Not scored. A person approved this sentence before." : "Not scored. No reviewer model has read this version."),
         el("ul", {}, s.issues.map((i) => el("li", {}, tag([i.severity, SEVERITY[i.severity]]), ` ${i.message} `,
           el("span", { class: "muted small" }, i.by === "check" ? "Code check" : i.by)))),
         !busy && !s.issues.length ? el("p", { class: "small muted" }, "No problems found.") : null),
-      s.terms.length ? el("section", {}, el("h2", {}, "Terms"), el("ul", {}, s.terms.map((t) =>
-        el("li", {}, el("strong", {}, t.text), t.preferred && " (preferred)", t.dnt ? ": keep in English " : ": ", !t.dnt && el("span", { lang: project.lang }, t.allowed.join(" / ")),
-          el("span", { class: "muted small" }, ` ${t.termbase}`))))) : "");
+      others.length ? el("section", {}, el("h2", {}, "Other terms"), el("ul", {}, others.map(term))) : "");
     detail.dispatchEvent(new Event("rendered"));
   }
   function lessonPanel(s, lessons) {
@@ -374,7 +443,8 @@ function suggestionCard(s, all, lang, reload) {
     el("div", { class: "row" }, tag([kind, ""]), n === 1 && tag(["Seen once", ""]),
       el("strong", {}, term ? s.english : [s.wrong || "(nothing)", " → ", s.chinese || "(removed)"])),
     text,
-    term && s.type === "Other" && el("p", { class: "small muted" }, s.soft ? "The model is told to prefer this where the meaning is the same. No check demands it."
+    term && (s.type === "Other" || s.text === s.english) && el("p", { class: "small muted" }, s.text === s.english ? "The name stays in English, and a sentence that changes it is flagged."
+      : s.soft ? "The model is told to prefer this where the meaning is the same. No check demands it."
       : "The model must use this, and a sentence without it is flagged."),
     s.replaces && el("p", { class: "small" }, tag(["Changes a list", "warn"]), ` Your term lists now say ${s.replaces}.`),
     rivals.length > 0 && el("p", { class: "small" }, tag(["Choose one", "warn"]), ` Your confirmed sentences also use ${rivals.map((o) => o.text).join(" and ")}. Approving this one dismisses the other.`),
@@ -401,7 +471,7 @@ async function suggestionsView() {
     }));
   };
   view.replaceChildren(el("section", { class: "panel" }, el("h1", {}, "Suggestions from your edits"),
-    el("p", { class: "muted small" }, "When you confirm a sentence, the app compares it with the machine's draft and suggests what to learn. Nothing here is used until you approve it. Approved suggestions apply to new projects only."), lang), body);
+    el("p", { class: "muted small" }, "When you confirm a sentence, the app compares it with the machine's draft and suggests what to learn. Names that you marked in it come here too. Nothing here is used until you approve it. Approved suggestions apply to new projects only."), lang), body);
   await load();
 }
 

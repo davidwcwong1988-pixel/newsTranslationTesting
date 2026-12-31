@@ -4,6 +4,7 @@ import csv
 import io
 import re
 from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass, field
 
 from openpyxl import load_workbook
@@ -36,6 +37,7 @@ class Term:
     termbase: str = ""
     level: str = "company"
     soft: bool = False  # preferred wording: the models are told, but no check demands it
+    mark: int = 0  # the id, when a person marked it in this project instead of a list naming it
 
     @property
     def allowed(self) -> tuple[str, ...]:
@@ -61,8 +63,22 @@ class Hit:
     @property
     def allowed(self) -> tuple[str, ...]:
         if self.term.dnt:
-            return (self.text, self.term.source)
+            return tuple(dict.fromkeys((self.text, self.term.source)))
         return tuple(dict.fromkeys(t for c in self.candidates for t in c.allowed))
+
+    @property
+    def certain(self) -> bool:
+        """Without a Chinese name, one capital may be an ordinary word, such as Sunday."""
+        return bool(self.allowed) or len(re.findall(r"\b[A-Z]", self.text)) > 1
+
+    @property
+    def counts(self) -> bool:
+        """Part of the entity score: a marked name, or a listed one that is not wording such as "settlement"."""
+        return bool(self.term.mark) or (self.certain and not self.term.soft and any(c.isupper() for c in self.term.source))
+
+    def right_in(self, target: str) -> bool:
+        """A name with no Chinese stays in English."""
+        return any(name in target for name in self.allowed or (self.text, self.term.source, *self.term.aliases))
 
 
 def quote_horses(target: str, hits: list[Hit]) -> str:
@@ -172,6 +188,14 @@ class TermIndex:
         self._required = _Names([t for t in terms if not t.soft])
         self._preferred = _Names([t for t in terms if t.soft])
 
+    def marked(self, marks: list[Term]) -> "TermIndex":
+        """The same lists with a person's marks, which replace what the lists say about the same words."""
+        if not marks:
+            return self
+        index = copy(self)
+        index._required = self._required.replacing(marks)
+        return index
+
     def find(self, text: str) -> list[Hit]:
         return self._required.find(text) + self._preferred.find(text)
 
@@ -181,15 +205,19 @@ class _Names:
 
     def __init__(self, terms: list[Term]):
         self._names: dict[tuple[str, ...], list[tuple[str, Term]]] = defaultdict(list)
-        self._lengths: dict[str, list[int]] = {}
         for term in terms:
             for name in (term.source, *term.aliases):
                 if tokens := _tokens(name):
                     self._names[tokens].append((name, term))
-        lengths = defaultdict(set)
+        self._lengths: dict[str, set[int]] = defaultdict(set)
         for tokens in self._names:
-            lengths[tokens[0]].add(len(tokens))
-        self._lengths = {first: sorted(found, reverse=True) for first, found in lengths.items()}
+            self._lengths[tokens[0]].add(len(tokens))
+
+    def replacing(self, terms: list[Term]) -> "_Names":
+        names = _Names(terms)
+        lengths = {first: self._lengths.get(first, set()) | found for first, found in names._lengths.items()}
+        names._names, names._lengths = {**self._names, **names._names}, {**self._lengths, **lengths}
+        return names
 
     def _candidates(self, tokens: tuple[str, ...], text: str) -> tuple[Term, ...]:
         found = []

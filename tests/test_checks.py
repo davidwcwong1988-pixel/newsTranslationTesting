@@ -203,3 +203,29 @@ def test_docx_keeps_structure():
     assert units == ["Hello world", "Tabbed", "Cell", "Head"]
     out = write_units("a.docx", raw.getvalue(), {0: "你好世界", 2: "格", 3: "頁首"})
     assert read_units("a.docx", out) == ["你好世界", "Tabbed", "格", "頁首"]
+
+
+def test_a_mark_replaces_what_the_lists_say_about_the_same_words():
+    lists = TermIndex([Term("Deep Wave", "深浪", kind="Horse"), Term("Deep Wave Cup", "深浪盃", kind="Race")])
+    marked = lists.marked([Term("deep wave", "大浪", kind="Horse", mark=7), Term("Lantern", "Lantern", dnt=True, mark=8)])
+    text = "Deep Wave won the Deep Wave Cup from Lantern."
+    assert [(h.text, h.allowed, h.term.mark) for h in marked.find(text)] == [
+        ("Deep Wave", ("大浪",), 7), ("Deep Wave Cup", ("深浪盃",), 0), ("Lantern", ("Lantern",), 8)]
+    assert [h.allowed for h in lists.find(text)] == [("深浪",), ("深浪盃",)]
+
+
+@pytest.mark.parametrize("term, target, right", [
+    (Term("Deep Wave", "深浪", accepted=("大浪",), kind="Horse"), "大浪勝出。", True),
+    (Term("Deep Wave", "深浪", kind="Horse"), "深海浪勝出。", False),
+    (Term("Deep Wave", "", kind="Horse"), "Deep Wave勝出。", True),
+    (Term("Deep Wave", "", kind="Horse"), "深浪勝出。", False),
+    (Term("Deep Wave", "Deep Wave", dnt=True), "深浪勝出。", False),
+    (Term("Deep", "Deep", dnt=True, mark=1), "深勝出。", False),
+    (Term("Deep", "", kind="Horse"), "深勝出。", None),  # may be an ordinary word
+    (Term("won", "勝出", mark=1), "深浪贏了。", False),
+    (Term("won", "勝出"), "深浪贏了。", None),  # wording, not a name
+    (Term("Deep Wave", "深浪", soft=True), "大浪勝出。", None),
+])
+def test_which_names_count_in_the_entity_score(term, target, right):
+    [hit] = TermIndex([term]).find("Deep Wave won.")
+    assert (hit.right_in(target) if hit.counts else None) is right

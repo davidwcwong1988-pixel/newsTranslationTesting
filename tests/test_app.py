@@ -515,5 +515,95 @@ def test_names_without_chinese_are_explained_to_both_models_and_the_person(api, 
     models.translate["Then Amber Kite won."] = "其後Amber Kite勝出。"
     s = finish(api, start(api, "Then Amber Kite won.", termbases=lists))["segments"][0]
     assert all("English name" in system for system in models.systems)
-    assert (s["needs_human"], s["score"], s["terms"]) == (False, 100, [])
+    assert (s["needs_human"], s["score"]) == (False, 100)
+    assert [(t["text"], t["allowed"], t["right"]) for t in s["terms"]] == [("Amber Kite", [], True)]
     assert "stays in English" in s["issues"][0]["message"]
+
+
+def upload(api, csv: str) -> list[int]:
+    api.post("/api/termbases", data={"name": "names", "level": "company"}, files={"file": ("n.csv", csv.encode())})
+    return [t["id"] for t in api.get("/api/termbases").json()]
+
+
+def mark(api, segment: dict, english: str, chinese: str = "", type: str = "Horse"):
+    return api.post(f"/api/segments/{segment['id']}/marks", json={"english": english, "chinese": chinese, "type": type})
+
+
+def race(api, models) -> dict:
+    """Deep Wave is on a list. Amber Kite is not, and the model makes a name up for it."""
+    lists = upload(api, "English,Chinese,Type\nDeep Wave,深浪,Horse\n")
+    models.translate |= {"Deep Wave beat Amber Kite.": "「深浪」擊敗風箏。", "Amber Kite is lame.": "風箏不良於行。", "Rates rose.": "利率上升。"}
+    return finish(api, start(api, "Deep Wave beat Amber Kite. Amber Kite is lame. Rates rose.", termbases=lists))
+
+
+def test_a_marked_name_counts_in_the_entity_score_and_not_in_quality(api, models):
+    p = race(api, models)
+    assert p["entities"] == {"names": 1, "right": 1, "score": 100, "right_before": 1, "score_before": 100}
+    assert mark(api, p["segments"][0], "Amber Kite", "「琥珀風箏」").status_code == 201
+    p = finish(api, p["id"])
+    assert (p["entities"]["right"], p["entities"]["names"], p["entities"]["score"]) == (1, 3, 33)
+    assert [[(t["text"], t["allowed"], t["right"]) for t in s["terms"]] for s in p["segments"]] == [
+        [("Deep Wave", ["深浪"], True), ("Amber Kite", ["琥珀風箏"], False)], [("Amber Kite", ["琥珀風箏"], False)], []]
+    assert [(s["needs_human"], s["score"]) for s in p["segments"]] == [(True, 100), (True, 100), (False, 100)]
+
+    models.translate["Amber Kite is lame."] = "琥珀風箏不良於行。"
+    api.post(f"/api/segments/{p['segments'][1]['id']}/retranslate", json={})
+    p = finish(api, p["id"])
+    assert "Amber Kite: 琥珀風箏" in models.calls[-1][3]
+    confirm(api, p["segments"][0], "「深浪」擊敗「琥珀風箏」。")
+    [row] = api.get("/api/projects").json()
+    assert row["entities"] == {"names": 3, "right": 3, "score": 100, "right_before": 2, "score_before": 66}
+
+
+def test_a_mark_can_be_changed_and_removed(api, models):
+    p = race(api, models)
+    mark(api, p["segments"][0], "Amber Kite", "琥珀風箏")
+    mark(api, p["segments"][0], "amber kite", "風箏")
+    p = finish(api, p["id"])
+    assert (p["entities"]["right"], p["entities"]["names"]) == (3, 3)
+    assert api.delete(f"/api/marks/{p['segments'][1]['terms'][0]['mark']}").status_code == 200
+    assert finish(api, p["id"])["entities"]["names"] == 1
+    assert api.delete("/api/marks/99").status_code == 404
+
+
+@pytest.mark.parametrize("english, chinese, problem", [
+    ("Silver Fern", "銀蕨", "not in this sentence"),
+    ("Wave", "浪", "Deep Wave"),  # the longer listed name would win, so the mark would do nothing
+    ("Amber Kite", "Amber", "Chinese name"),
+    (" ", "銀蕨", "not in this sentence"),
+])
+def test_a_mark_that_could_not_work_is_refused(api, models, english, chinese, problem):
+    p = race(api, models)
+    r = mark(api, p["segments"][0], english, chinese)
+    assert r.status_code == 422 and problem in r.json()["detail"]
+    assert finish(api, p["id"])["entities"]["names"] == 1
+
+
+@pytest.mark.parametrize("english, chinese, type, target, allowed", [
+    ("Amber Kite", "琥珀風箏", "Horse", "「深浪」擊敗「琥珀風箏」。", ["琥珀風箏"]),
+    ("Amber Kite", "琥珀風箏", "Other", "「深浪」擊敗琥珀風箏。", ["琥珀風箏"]),
+    ("Amber Kite", "", "Horse", "「深浪」擊敗Amber Kite。", ["Amber Kite"]),
+])
+def test_a_marked_name_becomes_a_suggestion_when_the_sentence_is_confirmed(api, models, english, chinese, type, target, allowed):
+    p = race(api, models)
+    mark(api, p["segments"][0], english, chinese, type)
+    assert api.get("/api/suggestions").json() == []
+    confirm(api, p["segments"][0], target)
+    [s] = learn(api, models, p["id"])
+    assert (s["english"], s["text"], s["type"], s["soft"], s["status"]) == (english, allowed[0], type, 0, "pending")
+    api.post(f"/api/suggestions/{s['id']}", json={"status": "approved"})
+    models.translate["Amber Kite won."] = "風箏勝出。"
+    new = finish(api, start(api, "Amber Kite won."))
+    assert ([t["allowed"] for t in new["segments"][0]["terms"]], new["entities"]["score"]) == ([allowed], 0)
+
+
+def test_a_name_marked_after_the_sentence_was_confirmed_is_learned_too(api, models):
+    p = race(api, models)
+    confirm(api, p["segments"][0], "「深浪」擊敗「琥珀風箏」。")
+    assert learn(api, models, p["id"]) == []
+    mark(api, p["segments"][0], "Amber Kite", "琥珀風箏")
+    for _ in range(200):
+        if found := api.get("/api/suggestions").json():
+            break
+        time.sleep(0.02)
+    assert [s["text"] for s in found] == ["琥珀風箏"]

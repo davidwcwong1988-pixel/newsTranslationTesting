@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -14,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import config as config_module
-from .accuracy import compare
+from .accuracy import compare, entity_score
 from .db import Store, load_issues
 from .documents import DocumentError, export_xliff, join_sentences, read_units, split_sentences, write_units
 from .domain import Decision, Origin, Stage, TargetLang, needs_human
@@ -22,7 +23,7 @@ from .learn import LEARNED_LISTS, SuggestionStatus
 from .llm import Client, LLMError
 from .pipeline import Pipeline, Worker
 from .qa import check, mixed_terms
-from .terms import LEVELS, TermFileError, parse_termbase
+from .terms import LEVELS, Hit, Term, TermFileError, parse_termbase
 from .tm import Memory, analyse, export_tmx, parse_tmx
 
 MAX_UPLOAD = 20 * 1024 * 1024
@@ -37,6 +38,12 @@ class DecisionIn(BaseModel):
 
 class RetranslateIn(BaseModel):
     instruction: str = ""
+
+
+class MarkIn(BaseModel):
+    english: str
+    chinese: str = ""  # empty means keep the English name
+    type: Literal["Horse", "Jockey", "Trainer", "Race", "Other"] = "Other"
 
 
 class SuggestionIn(BaseModel):
@@ -83,6 +90,9 @@ def create_app(config: config_module.Config | None = None, transport: httpx.Base
             raise HTTPException(404, "Segment not found.")
         return segment, get_project(segment["project_id"])
 
+    def entities(segments: list[dict], hits: dict[int, list[Hit]]) -> dict:
+        return entity_score([(hits[s["id"]], s["target"], s["draft"] or s["target"]) for s in segments if s["stage"] == Stage.DONE])
+
     def requeue(project_id: int) -> None:
         # A running project keeps its status. The worker checks for leftovers when it finishes.
         store.run("UPDATE project SET status='queued', error='' WHERE id=? AND status<>'running'", project_id)
@@ -101,11 +111,15 @@ def create_app(config: config_module.Config | None = None, transport: httpx.Base
 
     @app.get("/api/projects")
     def projects():
-        return store.rows("""
+        rows = store.rows("""
             SELECT p.id, p.name, p.filename, p.lang, p.translator, p.reviewer, p.status, p.error, p.created_at,
               COUNT(s.id) AS segments, SUM(s.stage='done') AS processed, SUM(s.decision='confirmed') AS confirmed,
               ROUND(AVG(CASE WHEN s.stage='done' THEN s.score END)) AS average_score
             FROM project p LEFT JOIN segment s ON s.project_id=p.id GROUP BY p.id ORDER BY p.id DESC""")
+        for p in rows:
+            terms, segments = store.term_index(p["id"]), store.segments(p["id"], Stage.DONE)
+            p["entities"] = entities(segments, {s["id"]: terms.find(s["source"]) for s in segments})
+        return rows
 
     @app.post("/api/projects", status_code=201)
     def create_project(
@@ -161,15 +175,17 @@ def create_app(config: config_module.Config | None = None, transport: httpx.Base
                                      "stage", "decision", "score", "lesson")},
                 "machine": s["draft"] if s["decision"] == Decision.CONFIRMED and s["draft"] != s["target"] else "",
                 "issues": issues,
-                "needs_human": s["stage"] == Stage.DONE and s["decision"] == Decision.PENDING and needs_human(issues),
+                "needs_human": s["stage"] == Stage.DONE and s["decision"] == Decision.PENDING and (
+                    needs_human(issues) or any(h.counts and not h.right_in(s["target"]) for h in hits[s["id"]])),
                 "terms": [
-                    {"text": h.text, "allowed": h.allowed, "termbase": h.term.termbase, "dnt": h.term.dnt, "preferred": h.term.soft}
-                    for h in hits[s["id"]] if h.allowed
+                    {"text": h.text, "allowed": h.allowed, "termbase": h.term.termbase, "dnt": h.term.dnt, "preferred": h.term.soft,
+                     "mark": h.term.mark, "type": h.term.kind, "counts": h.counts, "right": h.right_in(s["target"])}
+                    for h in hits[s["id"]] if h.certain
                 ],
             })
         return {
             **{k: project[k] for k in ("id", "name", "filename", "lang", "translator", "reviewer", "style", "status", "error")},
-            "analysis": json.loads(project["analysis"]), "segments": segments,
+            "analysis": json.loads(project["analysis"]), "segments": segments, "entities": entities(rows, hits),
             "accuracy": compare("".join(s["target"] for s in rows), project["reference"], [s["source"] for s in rows], terms)
             if project["reference"] else None,
         }
@@ -221,6 +237,28 @@ def create_app(config: config_module.Config | None = None, transport: httpx.Base
         if decision == Decision.CONFIRMED:
             store.fill(project["id"], segment, target, [i for i in issues if i.by == "check"])
             worker.wake()  # to look for a lesson
+        return {"ok": True}
+
+    @app.post("/api/segments/{segment_id}/marks", status_code=201)
+    def add_mark(segment_id: int, body: MarkIn):
+        """A person says what a name in the English must become. It applies to the whole project."""
+        segment, project = get_segment(segment_id)
+        english, chinese = " ".join(body.english.split()), " ".join(body.chinese.split()).strip("「」")
+        if chinese and not re.search(r"[\u3400-\u9fff]", chinese):
+            raise HTTPException(422, "Write the Chinese name, or leave it empty to keep the English one.")
+        hits = store.term_index(project["id"]).marked([Term(english, chinese or english, mark=-1)]).find(segment["source"])
+        written = next((h.text for h in hits if h.term.mark == -1), None)
+        if written is None:
+            longer = next((h.text for h in hits if english and english.lower() in h.text.lower()), None)
+            raise HTTPException(422, f"Mark the whole name, {longer}." if longer else f"“{english}” is not in this sentence.")
+        store.add_mark(segment, written if written.lower() == english.lower() else english, chinese, body.type)
+        worker.wake()  # to look for a lesson when the sentence is already confirmed
+        return {"ok": True}
+
+    @app.delete("/api/marks/{mark_id}")
+    def delete_mark(mark_id: int):
+        if not store.run("DELETE FROM mark WHERE id=?", mark_id):
+            raise HTTPException(404, "Mark not found.")
         return {"ok": True}
 
     @app.post("/api/projects/{project_id}/suggestions")

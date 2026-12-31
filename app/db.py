@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS suggestion (  -- text is what is applied: the Chinese
   against INTEGER NOT NULL, replaces TEXT NOT NULL, soft INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','dismissed')),
   UNIQUE (lang, kind, english, wrong, chinese));
+CREATE TABLE IF NOT EXISTS mark (  -- names a person marked in one project; no Chinese means keep the English
+  id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES project ON DELETE CASCADE,
+  english TEXT NOT NULL COLLATE NOCASE, chinese TEXT NOT NULL, type TEXT NOT NULL, UNIQUE (project_id, english));
 """
 
 
@@ -231,7 +234,7 @@ class Store:
             c.executemany(
                 "INSERT INTO suggestion (lang, kind, english, wrong, chinese, type, text, evidence, against, replaces, soft) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET evidence=excluded.evidence, "
-                "against=excluded.against, replaces=excluded.replaces, soft=excluded.soft WHERE status='pending'",
+                "against=excluded.against, replaces=excluded.replaces, soft=excluded.soft, type=excluded.type WHERE status='pending'",
                 [(lang, s.kind, s.english, s.wrong, s.chinese, s.type, s.text,
                   json.dumps([e.model_dump() for e in s.evidence], ensure_ascii=False), s.against, s.replaces, s.soft) for s in found],
             )
@@ -263,7 +266,8 @@ class Store:
                 "SELECT english, text, type, soft FROM suggestion WHERE lang=? AND kind='term' AND status='approved' ORDER BY id",
                 row["lang"])
             self.add_termbase(LEARNED_LISTS[row["lang"]], "project", [
-                Term(r["english"], r["text"], kind="" if r["type"] == "Other" else r["type"], soft=bool(r["soft"])) for r in approved])
+                Term(r["english"], r["text"], kind="" if r["type"] == "Other" else r["type"],
+                     dnt=r["text"] == r["english"], soft=bool(r["soft"])) for r in approved])
         return True
 
     # Terms and memory
@@ -291,6 +295,24 @@ class Store:
         return bool(deleted)
 
     def term_index(self, project_id: int) -> TermIndex:
+        """The project's lists, with the names a person marked in it."""
+        return self.list_index(project_id).marked(self.marks(project_id))
+
+    def marks(self, project_id: int) -> list[Term]:
+        return [
+            Term(r["english"], r["chinese"] or r["english"], kind="" if r["type"] == "Other" else r["type"],
+                 dnt=not r["chinese"], termbase="marked by you", mark=r["id"])
+            for r in self.rows("SELECT * FROM mark WHERE project_id=? ORDER BY id", project_id)
+        ]
+
+    def add_mark(self, segment: dict, english: str, chinese: str, type: str) -> None:
+        """Marking a name again replaces the earlier mark."""
+        self.run("INSERT INTO mark (project_id, english, chinese, type) VALUES (?,?,?,?) "
+                 "ON CONFLICT DO UPDATE SET english=excluded.english, chinese=excluded.chinese, type=excluded.type",
+                 segment["project_id"], english, chinese, type)
+        self.run("UPDATE segment SET lesson=? WHERE id=? AND decision='confirmed' AND draft<>''", Lesson.QUEUED.value, segment["id"])
+
+    def list_index(self, project_id: int) -> TermIndex:
         indexes = self._indexes
         lists = self.rows("SELECT termbase_id AS id FROM project_termbase WHERE project_id=? ORDER BY 1", project_id)
         key = tuple(r["id"] for r in lists)

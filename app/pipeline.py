@@ -10,7 +10,7 @@ import threading
 
 from .db import SegmentGone, Store, load_issues
 from .domain import Issue, Lesson, Origin, Severity, Stage, TargetLang, fixable, score
-from .learn import verify
+from .learn import Proposal, verify
 from .llm import Client, LLMError, ReviewUnreadable
 from .qa import check
 from .terms import quote_horses
@@ -43,9 +43,11 @@ class Pipeline:
         result = Lesson.FAILED
         try:
             own = [s for s in self._store.confirmed(lang.value) if s.id in ids]
+            marks = [Proposal(kind="term", english=t.source, chinese=t.target, type=t.kind or "Other", marked=True)
+                     for t in self._store.marks(project["id"])]
             proposals, complete = self._client.propose(project["reviewer"] or project["translator"], own, lang)
             # Read the sentences again, because a person may have changed one while the model was thinking.
-            found = verify(proposals, self._store.confirmed(lang.value), self._store.term_index(project["id"]))
+            found = verify(marks + proposals, self._store.confirmed(lang.value), self._store.list_index(project["id"]))
             self._store.add_suggestions(lang.value, found)
             result = Lesson.DONE if complete else Lesson.FAILED
         except LLMError as e:

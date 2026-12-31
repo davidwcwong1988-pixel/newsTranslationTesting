@@ -50,16 +50,16 @@ def check(source: str, target: str, lang: TargetLang, hits: list[Hit]) -> list[I
         if not hit.allowed:
             japanese = f" ({hit.term.japanese})" if hit.term.japanese else ""
             unknown = f"The lists have no Chinese name for {hit.text}{japanese}"
-            if any(name in target for name in (hit.text, hit.term.source, *hit.term.aliases)):
+            if hit.right_in(target):
                 add("terminology", Severity.INFO, f"{unknown}, so it stays in English.")
-            elif len(re.findall(r"\b[A-Z]", hit.text)) > 1:  # One capital may be an ordinary word, such as Sunday.
+            elif hit.certain:
                 add("terminology", Severity.INFO, f"{unknown}, but it is not in English here. Check it.", True)
             continue
         words = [w for w in words if not (hit.term.dnt and w in hit.text)]
         if hit.ambiguous:
             names = " / ".join(c.target for c in hit.candidates)
             add("terminology", Severity.INFO, f"{hit.text} has conflicting entries: {names}. Choose one.", True)
-        if not any(a in target for a in hit.allowed):
+        if not hit.right_in(target):
             rule = "keep it in English" if hit.term.dnt else f"use {hit.term.target}"
             add("terminology", Severity.MAJOR, f"{hit.text}: {rule} ({hit.term.termbase}).")
 

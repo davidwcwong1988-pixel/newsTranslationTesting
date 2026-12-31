@@ -39,6 +39,7 @@ class Proposal(BaseModel):
     chinese: str = ""
     type: Literal["Horse", "Jockey", "Trainer", "Race", "Other"] = "Other"
     rule: str = ""
+    marked: bool = False  # a person marked this name, so the model did not have to find it
 
 
 class Suggestion(Proposal):
@@ -109,9 +110,13 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             return chinese in final
 
         # "jockey" is a word and "Ann Lee" is a name, whatever type the model gives them.
-        is_name = p.kind == "term" and p.type.lower() in NAME_KINDS and english[0].isupper()
+        is_name = p.marked or (p.kind == "term" and p.type.lower() in NAME_KINDS and english[0].isupper())
         if p.kind == "term" and not re.search(r"[\u3400-\u9fff]", chinese):
-            continue
+            if not p.marked:
+                continue
+            text = english  # kept in English, spaces included
+        else:
+            text = chinese
         # A person who confirms a sentence has accepted its names, so an unedited one counts too.
         evidence = [s for s in sentences if applies(s) and uses(s)] if is_name else [e for e in edits if shows(e)]
         if len(evidence) < (MIN_EDITS if p.kind == "style" and not chinese else 1):
@@ -124,7 +129,7 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             # Other confirmed wording means that the English has more than one good translation.
             soft = not is_name and (len(evidence) < MIN_EDITS or bool(against))
             current = [h for h in terms.find(english) if h.text.lower() == english.lower()]
-            if any(chinese in h.allowed for h in current):
+            if any(text in h.allowed for h in current):
                 continue
             replaces, rule = " / ".join(c.target for h in current for c in h.candidates), ""
         else:
@@ -133,7 +138,7 @@ def verify(proposals: list[Proposal], sentences: list[Edit], terms: TermIndex) -
             if not rule:
                 continue
         kept.setdefault((p.kind, english.lower(), wrong, chinese), Suggestion(
-            kind=p.kind, english=english, wrong=wrong, chinese=chinese,
+            kind=p.kind, english=english, wrong=wrong, chinese=text,
             type=p.type if is_name else "Other", rule=rule,
             evidence=evidence[-MAX_EXAMPLES:], against=len(against), replaces=replaces, soft=soft,
         ))

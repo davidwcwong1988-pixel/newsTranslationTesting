@@ -61,6 +61,11 @@ progress { width: 100%; accent-color: var(--accent); }
 .detail textarea { font-size: 17px; line-height: 1.6; } .detail section { margin-top: 18px; }
 .detail ul { list-style: none; margin: 0; padding: 0; } .detail li { padding: 8px 0; border-top: 1px solid var(--line); }
 .points { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.detail > .row { margin-bottom: 8px; }
+.scores { margin: 12px 0; padding: 14px 18px; } .scores p, .scores h2 { margin: 0; }
+mark { background: none; color: inherit; text-decoration: underline 2px; text-underline-offset: 3px; }
+mark.right { text-decoration-color: var(--accent); } mark.wrong { background: var(--bad-soft); text-decoration: underline wavy var(--bad); }
+.mark-form { border: 1px solid var(--accent); border-radius: 8px; padding: 12px; margin-bottom: 12px; gap: 10px; } .mark-form p { margin: 0; }
 .suggestion { display: grid; gap: 10px; padding: 14px 0; border-top: 1px solid var(--line); } .suggestion p { margin: 0; }
 .compare { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0 0 12px; }
 .compare dt { color: var(--muted); font-size: 13px; padding-top: 2px; } .compare dd { margin: 0; overflow-wrap: anywhere; }
