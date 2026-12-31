@@ -713,7 +713,7 @@ Japanese names are stored for lookup and search. They aren’t sent to the model
 
 Status: BUILT. This describes the app as it runs now.
 
-Confirmed edits improve later articles in two ways: translation memory reuses sentences, and approved suggestions add names, wording and style rules. The Qwen model itself is never retrained.
+Confirmed edits improve later articles in two ways: translation memory reuses sentences, and approved suggestions add names, wording and style rules. Lessons don’t retrain the Qwen model itself.
 
 How a correction prevents the same mistake, the exact rules for each button and the known gaps are in Feedback rules. People who use the app have an [illustrated guide](user-guide.md).
 
